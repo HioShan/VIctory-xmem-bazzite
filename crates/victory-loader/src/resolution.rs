@@ -171,6 +171,82 @@ pub(crate) fn pool_check_code() -> Vec<u8> {
     c
 }
 
+/// The settings collection's copy (`0x1D70750`), which every settings store
+/// goes through (from VIctory-NVIDIA 0c0d466): its last store of the video
+/// block and the `vzeroupper` after it (11 bytes). The video settings start
+/// at collection `+0x450`: legacy UI flag `+0x638` (settings `+0x1E8`),
+/// legacy UI size `+0x63C/+0x640`, output size `+0x654/+0x658`.
+pub const SETTINGS_COPY: Site = Site {
+    at: 0x1d70b98,
+    what: "settings video block store",
+    bytes: &[0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00, 0xc5, 0xf8, 0x77],
+};
+
+/// Padding (`int3`) between two functions, inside the mapped code.
+pub const SETTINGS_CAVE_AT: usize = 0x55ff285;
+pub const SETTINGS_CAVE_LEN: usize = 59;
+static SETTINGS_CAVE_SPACE: [u8; SETTINGS_CAVE_LEN] = [0xcc; SETTINGS_CAVE_LEN];
+pub const SETTINGS_CAVE: Site = Site {
+    at: SETTINGS_CAVE_AT,
+    what: "settings patch cave",
+    bytes: &SETTINGS_CAVE_SPACE,
+};
+
+/// The UI memory pool's `mov ecx, 0x4000000` (Series X; Series S: 0x5200000).
+pub const UI_POOL: Site = Site {
+    at: 0x247ad4a,
+    what: "UI memory pool size",
+    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04],
+};
+
+/// `VICTORY_LEGACY_UI=1`: lay the UI out on the 3840x2160 stage its menus are
+/// authored for and scale it onto the output, as Series S does at 1080p.
+/// Without it, a 720p output lays the UI out on a 720p stage with 4K-sized
+/// content: menus and the HUD come out too large (VIctory-NVIDIA 01e35e4).
+pub fn legacy_ui() -> bool {
+    std::env::var_os("VICTORY_LEGACY_UI").is_some_and(|v| v == "1")
+}
+
+fn pair(w: u32, h: u32) -> [u8; 8] {
+    ((u64::from(h) << 32) | u64::from(w)).to_le_bytes()
+}
+
+/// The code written in the cave: the copy's own store, then the legacy UI
+/// flag 1, the legacy UI size 3840x2160 and the output size, then the jump
+/// back after [`SETTINGS_COPY`].
+pub fn settings_cave_code(width: u32, height: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    c.extend_from_slice(&[0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00]); // vmovups [rsi+0x638], ymm0
+    c.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]); // mov byte [rsi+0x638], 1
+    c.extend_from_slice(&[0x48, 0xb8]);
+    c.extend_from_slice(&pair(3840, 2160));
+    c.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0x00, 0x00]); // mov [rsi+0x63c], rax
+    c.extend_from_slice(&[0x48, 0xb8]);
+    c.extend_from_slice(&pair(width, height));
+    c.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0x00, 0x00]); // mov [rsi+0x654], rax
+    c.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    let back = SETTINGS_COPY.at as i64 + SETTINGS_COPY.bytes.len() as i64
+        - (SETTINGS_CAVE_AT as i64 + c.len() as i64 + 5);
+    c.push(0xe9);
+    c.extend_from_slice(&(back as i32).to_le_bytes());
+    c
+}
+
+/// `jmp cave` and NOPs over the copy's last store.
+pub fn settings_copy_code() -> Vec<u8> {
+    let mut site = vec![0x90u8; SETTINGS_COPY.bytes.len()];
+    site[0] = 0xe9;
+    let to = SETTINGS_CAVE_AT as i64 - (SETTINGS_COPY.at as i64 + 5);
+    site[1..5].copy_from_slice(&(to as i32).to_le_bytes());
+    site
+}
+
+/// The UI pool size for two 3840x2160 legacy UI surfaces and two output
+/// targets, rounded to 2 MiB (0x4800000 for 1280x720).
+pub fn ui_pool_code() -> Vec<u8> {
+    [0xb9, 0x00, 0x00, 0x80, 0x04].to_vec()
+}
+
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
 /// 2/3` (the scale +0x7e9440 renders at).
 pub(crate) const OWN_SCALE: Site = Site {
@@ -330,9 +406,18 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        if (w, h) != (3840, 2160) && legacy_ui() {
+            // The settings-cave route (VIctory-NVIDIA 0c0d466): the title's
+            // own settings get legacy UI flag 1, legacy UI size 3840x2160 and
+            // the output size, so the UI is laid out 4K and scaled.
+            asked.push((&SETTINGS_CAVE, settings_cave_code(w, h), format!("{w}x{h}")));
+            asked.push((&SETTINGS_COPY, settings_copy_code(), format!("{w}x{h}")));
+            asked.push((&UI_POOL, ui_pool_code(), format!("{w}x{h}")));
+        } else {
+            asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+            if (w, h) != (3840, 2160) {
+                asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            }
         }
     }
     if let Some(s) = asked_render_scale() {
