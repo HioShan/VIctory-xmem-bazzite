@@ -241,14 +241,16 @@ pub fn settings_copy_code() -> Vec<u8> {
     site
 }
 
-/// The UI pool size for two 3840x2160 legacy UI surfaces and two output
-/// targets of `width` x `height`, 4 bytes a pixel, rounded up to 2 MiB
-/// (0x4800000 for 1280x720, 0x5c00000 for 2560x1440). As ported it was
-/// 0x4800000 whatever the output: at 2560x1440 the title's placement in the
-/// pool failed (`E_INVALIDARG`) and its own check stopped it (run sx-1440).
+/// The UI pool size: two 3840x2160 legacy UI surfaces and two output targets
+/// of `width` x `height` at 4 bytes a pixel, rounded up to 2 MiB, and 16 MiB
+/// more for what the surfaces' tiling adds. As ported it was 0x4800000 (the
+/// sum for 1280x720 alone) whatever the output: at 2560x1440 the title's own
+/// allocator ran out in the pool (from `create_committed3` through `XMemAlloc`)
+/// and stopped on its assertion (run sx-1440); the sum alone, 0x5c00000, was
+/// still short. The pool's left-over check ([`POOL_CHECK`]) goes with it.
 pub fn ui_pool_code(width: u32, height: u32) -> Vec<u8> {
     let bytes = (2 * 3840 * 2160 + 2 * u64::from(width) * u64::from(height)) * 4;
-    let pool = u32::try_from(bytes.next_multiple_of(2 << 20)).unwrap_or(u32::MAX);
+    let pool = u32::try_from(bytes.next_multiple_of(2 << 20) + (16 << 20)).unwrap_or(u32::MAX);
     let mut c = vec![0xb9];
     c.extend_from_slice(&pool.to_le_bytes());
     c
@@ -420,6 +422,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             asked.push((&SETTINGS_CAVE, settings_cave_code(w, h), format!("{w}x{h}")));
             asked.push((&SETTINGS_COPY, settings_copy_code(), format!("{w}x{h}")));
             asked.push((&UI_POOL, ui_pool_code(w, h), format!("{w}x{h}")));
+            // A pool larger than its back buffers is more than 2 MB left over.
+            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         } else {
             asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
             if (w, h) != (3840, 2160) {
@@ -476,10 +480,11 @@ mod tests {
     }
 
     #[test]
-    fn the_ui_pool_holds_two_4k_ui_surfaces_and_two_outputs() {
-        assert_eq!(ui_pool_code(1280, 720), [0xb9, 0x00, 0x00, 0x80, 0x04], "the ported 720p size");
-        assert_eq!(ui_pool_code(2560, 1440)[1..], 0x5c0_0000u32.to_le_bytes());
-        assert_eq!(ui_pool_code(1920, 1080)[1..], 0x500_0000u32.to_le_bytes());
+    fn the_ui_pool_holds_two_4k_ui_surfaces_two_outputs_and_room() {
+        assert_eq!(ui_pool_code(1280, 720)[1..], 0x580_0000u32.to_le_bytes());
+        assert_eq!(ui_pool_code(2560, 1440)[1..], 0x6c0_0000u32.to_le_bytes());
+        assert_eq!(ui_pool_code(1920, 1080)[1..], 0x600_0000u32.to_le_bytes());
+        assert_eq!(ui_pool_code(1920, 1080)[0], 0xb9, "mov ecx, imm32");
     }
 
     /// The calls and loads in the bytes compared are the ones the
