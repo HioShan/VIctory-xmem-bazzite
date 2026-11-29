@@ -192,11 +192,22 @@ pub const SETTINGS_CAVE: Site = Site {
     bytes: &SETTINGS_CAVE_SPACE,
 };
 
-/// The UI memory pool's `mov ecx, 0x4000000` (Series X; Series S: 0x5200000).
+/// The UI memory pool's size, chosen at +0x247ad45..+0x247ad59 by the console
+/// the title runs as: `mov eax, 0x5200000` (Series S), `mov ecx, 0x4000000`
+/// (Series X), `cmovne rcx, rax`. [`UI_POOL`] is the Series X one,
+/// [`UI_POOL_S`] the Series S one; both are written, so either console gets
+/// the size asked for.
 pub const UI_POOL: Site = Site {
     at: 0x247ad4a,
     what: "UI memory pool size",
     bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04],
+};
+
+/// See [`UI_POOL`]: `mov eax, 0x5200000`, the size Series S takes.
+pub const UI_POOL_S: Site = Site {
+    at: 0x247ad45,
+    what: "UI memory pool size (Series S)",
+    bytes: &[0xb8, 0x00, 0x00, 0x20, 0x05],
 };
 
 /// `VICTORY_LEGACY_UI=1`: lay the UI out on the 3840x2160 stage its menus are
@@ -244,14 +255,16 @@ pub fn settings_copy_code() -> Vec<u8> {
 /// The UI pool size: two 3840x2160 legacy UI surfaces and two output targets
 /// of `width` x `height` at 4 bytes a pixel, rounded up to 2 MiB, and 16 MiB
 /// more for what the surfaces' tiling adds. As ported it was 0x4800000 (the
-/// sum for 1280x720 alone) whatever the output: at 2560x1440 the title's own
-/// allocator ran out in the pool (from `create_committed3` through `XMemAlloc`)
-/// and stopped on its assertion (run sx-1440); the sum alone, 0x5c00000, was
-/// still short. The pool's left-over check ([`POOL_CHECK`]) goes with it.
-pub fn ui_pool_code(width: u32, height: u32) -> Vec<u8> {
+/// sum for 1280x720 alone) whatever the output, and only for Series X: at
+/// 2560x1440 the title's own allocator ran out in the pool (from
+/// `create_committed3` through `XMemAlloc`) and stopped on its assertion (run
+/// sx-1440); the sum alone, 0x5c00000, was still short. The pool's left-over
+/// check ([`POOL_CHECK`]) goes with it. `op` is the instruction's opcode:
+/// 0xb9 (`mov ecx`, [`UI_POOL`]) or 0xb8 (`mov eax`, [`UI_POOL_S`]).
+pub fn ui_pool_code(op: u8, width: u32, height: u32) -> Vec<u8> {
     let bytes = (2 * 3840 * 2160 + 2 * u64::from(width) * u64::from(height)) * 4;
     let pool = u32::try_from(bytes.next_multiple_of(2 << 20) + (16 << 20)).unwrap_or(u32::MAX);
-    let mut c = vec![0xb9];
+    let mut c = vec![op];
     c.extend_from_slice(&pool.to_le_bytes());
     c
 }
@@ -421,7 +434,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             // the output size, so the UI is laid out 4K and scaled.
             asked.push((&SETTINGS_CAVE, settings_cave_code(w, h), format!("{w}x{h}")));
             asked.push((&SETTINGS_COPY, settings_copy_code(), format!("{w}x{h}")));
-            asked.push((&UI_POOL, ui_pool_code(w, h), format!("{w}x{h}")));
+            asked.push((&UI_POOL, ui_pool_code(0xb9, w, h), format!("{w}x{h}")));
+            asked.push((&UI_POOL_S, ui_pool_code(0xb8, w, h), format!("{w}x{h}")));
             // A pool larger than its back buffers is more than 2 MB left over.
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         } else {
@@ -481,10 +495,12 @@ mod tests {
 
     #[test]
     fn the_ui_pool_holds_two_4k_ui_surfaces_two_outputs_and_room() {
-        assert_eq!(ui_pool_code(1280, 720)[1..], 0x580_0000u32.to_le_bytes());
-        assert_eq!(ui_pool_code(2560, 1440)[1..], 0x6c0_0000u32.to_le_bytes());
-        assert_eq!(ui_pool_code(1920, 1080)[1..], 0x600_0000u32.to_le_bytes());
-        assert_eq!(ui_pool_code(1920, 1080)[0], 0xb9, "mov ecx, imm32");
+        assert_eq!(ui_pool_code(0xb9, 1280, 720)[1..], 0x580_0000u32.to_le_bytes());
+        assert_eq!(ui_pool_code(0xb9, 2560, 1440)[1..], 0x6c0_0000u32.to_le_bytes());
+        assert_eq!(ui_pool_code(0xb9, 1920, 1080)[1..], 0x600_0000u32.to_le_bytes());
+        assert_eq!(ui_pool_code(0xb9, 1920, 1080)[0], UI_POOL.bytes[0], "mov ecx, imm32");
+        assert_eq!(ui_pool_code(0xb8, 1920, 1080)[0], UI_POOL_S.bytes[0], "mov eax, imm32");
+        assert_eq!(UI_POOL.at, UI_POOL_S.at + UI_POOL_S.bytes.len(), "eax's mov just before ecx's");
     }
 
     /// The calls and loads in the bytes compared are the ones the
