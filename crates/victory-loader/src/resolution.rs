@@ -242,9 +242,16 @@ pub fn settings_copy_code() -> Vec<u8> {
 }
 
 /// The UI pool size for two 3840x2160 legacy UI surfaces and two output
-/// targets, rounded to 2 MiB (0x4800000 for 1280x720).
-pub fn ui_pool_code() -> Vec<u8> {
-    [0xb9, 0x00, 0x00, 0x80, 0x04].to_vec()
+/// targets of `width` x `height`, 4 bytes a pixel, rounded up to 2 MiB
+/// (0x4800000 for 1280x720, 0x5c00000 for 2560x1440). As ported it was
+/// 0x4800000 whatever the output: at 2560x1440 the title's placement in the
+/// pool failed (`E_INVALIDARG`) and its own check stopped it (run sx-1440).
+pub fn ui_pool_code(width: u32, height: u32) -> Vec<u8> {
+    let bytes = (2 * 3840 * 2160 + 2 * u64::from(width) * u64::from(height)) * 4;
+    let pool = u32::try_from(bytes.next_multiple_of(2 << 20)).unwrap_or(u32::MAX);
+    let mut c = vec![0xb9];
+    c.extend_from_slice(&pool.to_le_bytes());
+    c
 }
 
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
@@ -412,7 +419,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             // the output size, so the UI is laid out 4K and scaled.
             asked.push((&SETTINGS_CAVE, settings_cave_code(w, h), format!("{w}x{h}")));
             asked.push((&SETTINGS_COPY, settings_copy_code(), format!("{w}x{h}")));
-            asked.push((&UI_POOL, ui_pool_code(), format!("{w}x{h}")));
+            asked.push((&UI_POOL, ui_pool_code(w, h), format!("{w}x{h}")));
         } else {
             asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
             if (w, h) != (3840, 2160) {
@@ -466,6 +473,13 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+    }
+
+    #[test]
+    fn the_ui_pool_holds_two_4k_ui_surfaces_and_two_outputs() {
+        assert_eq!(ui_pool_code(1280, 720), [0xb9, 0x00, 0x00, 0x80, 0x04], "the ported 720p size");
+        assert_eq!(ui_pool_code(2560, 1440)[1..], 0x5c0_0000u32.to_le_bytes());
+        assert_eq!(ui_pool_code(1920, 1080)[1..], 0x500_0000u32.to_le_bytes());
     }
 
     /// The calls and loads in the bytes compared are the ones the
