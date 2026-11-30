@@ -50,6 +50,8 @@ struct Job {
     made: bool,
     /// The made frame is shown from `made_ui` (two planes), else `made`.
     ui: bool,
+    /// When the title's thread handed it over.
+    handed: Instant,
 }
 
 struct Shared {
@@ -197,6 +199,7 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
     let mut interval = Duration::from_millis(33);
     let mut last_job: Option<Instant> = None;
     let mut last_real: Option<Instant> = None;
+    let mut last_present: Option<Instant> = None;
     let (mut since, mut shown, mut real, mut made) = (Instant::now(), 0u32, 0u32, 0u32);
     let mut show = |source: &ID3D12Resource| -> bool {
         let list = &lists[which];
@@ -255,26 +258,39 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
         let slot = &slots[job.slot];
         if job.made {
             // The made frame at the midpoint after the last real one (at once
-            // if the card had it ready later than that); never dropped for a
-            // newer slot, which would leave the pair back to back.
+            // if the card had it ready later than that), and never sooner
+            // than a quarter interval after the last present; never dropped
+            // for a newer slot, which would leave the pair back to back.
             if let Some(at) = last_real {
-                sleep_until(at + interval / 2);
+                let mut target = at + interval / 2;
+                if let Some(any) = last_present {
+                    target = target.max(any + interval / 4);
+                }
+                sleep_until(target);
             }
             if show(if job.ui { &slot.made_ui } else { &slot.made }) {
                 shown += 1;
                 made += 1;
                 let at = Instant::now();
-                // The real frame half an interval after it; a quarter when a
-                // newer slot already waits (behind: catch up without a pair
-                // back to back).
-                let behind = shared.job.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                last_present = Some(at);
+                // The real frame half an interval after it; a quarter when
+                // this slot waited more than two intervals since the title
+                // handed it over (behind: catch up without a pair back to
+                // back). A newer slot waiting is no sign of that: the card
+                // ends each slot after the next one is handed over.
+                let behind = at.duration_since(job.handed) > interval * 2;
                 sleep_until(at + if behind { interval / 4 } else { interval / 2 });
             }
+        }
+        if let Some(any) = last_present {
+            sleep_until(any + interval / 4);
         }
         if show(&slot.real) {
             shown += 1;
             real += 1;
-            last_real = Some(Instant::now());
+            let at = Instant::now();
+            last_real = Some(at);
+            last_present = Some(at);
         }
         let seconds = since.elapsed().as_secs_f64();
         if seconds >= 1.0 {
@@ -510,6 +526,7 @@ impl Host {
             number,
             made: made_one,
             ui: overlay.is_some(),
+            handed: Instant::now(),
         });
         direct.shared.moved.notify_all();
         true
