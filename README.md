@@ -1,5 +1,7 @@
 # VIctory xmem
 
+> **This fork:** the `bazzite` branch adds frame generation presented by its own thread, a 1080p interface fix and stability patches, measured on Bazzite with an RX 9070 XT. See [BAZZITE.md](BAZZITE.md).
+
 [VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card.
 A patched RADV maps the title's memory straight into the GPU, the way the
 console shares it, so nothing is copied back and forth every frame.

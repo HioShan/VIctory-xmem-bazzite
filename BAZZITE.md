@@ -1,0 +1,74 @@
+# xmem on Bazzite with an RX 9070 XT — the `bazzite` branch
+
+This branch is [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (`main` at `37bb30f`) with the changes
+below, used and measured on one PC. **No game files, game data, logs, saves or binaries are included.** Bring your own
+dump. License: GPL-3.0-or-later, as upstream; every change keeps its author and names where it came from.
+
+| | |
+|---|---|
+| PC | Ryzen 7 9700X, 32 GB, Radeon RX 9070 XT 16 GB (Resizable BAR), two 1920×1080 screens (165 Hz, 75 Hz) |
+| OS | Bazzite (Fedora atomic), kernel 7.3 |
+| Driver | Mesa 26.3.1 + this branch's `patches/mesa.patch`, only for the game's process (`VK_DRIVER_FILES`) |
+| Runtime | GE-Proton 11-11 with a wineserver that keeps mapped views in a tree (as upstream's `patches/wine.patch`) |
+| Profile | Series X, ray tracing off |
+
+## What this branch adds
+
+Everything new is off by default unless said otherwise.
+
+| Change | Switch | Where it comes from |
+|---|---|---|
+| **AMD frame generation presented by a thread of ours**: AMD's frame generation context alone (no AMD swap chain), the made frame shown at the midpoint between real frames, the interface laid over both frames (not interpolated). Through AMD's own swap chain under Proton the made frame left 0–1 ms after the real one, so it was never seen | `VICTORY_FRAMEGEN=1` + `VICTORY_FRAMEGEN_DIRECT=1` | Design after [claude-enjoyer-6205](https://github.com/claude-enjoyer-6205/claude-enjoyer-6205-victory)'s `direct` mode (`docs/frame-generation.md`); code written for xmem (`crates/victory-gpu/src/framegen/direct.rs`, `host/fgdirect.rs`) |
+| Frame generation through AMD's swap chain, fed by the host's FSR serving the title's own upscale | `VICTORY_FRAMEGEN=1` | Port of MrSkelee/VIctory-MrSkele-AMD's `ffx.rs` through our earlier fork; FSR provider 4.1.2, else the newest 3.1 |
+| Pacing switches for that swap chain (none helped under Proton) | `VICTORY_FRAMEGEN_VSYNC`, `_ASYNC`, `_PACING` | Ours |
+| The panel says `FG:ON n` (frames shown a second) instead of a fixed `FG:OFF` | — | Ours |
+| The interface laid out on the 4K stage and scaled: without it Series X's interface is huge at a 1080p output | `VICTORY_LEGACY_UI=1` | v.victory and [zocram4cc/victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) (4 commits) |
+| The title's two deliberate stores to address 0 (hang handler of a cross-queue wait, heartbeat watchdog) made no-ops: under Wine a slow frame or a stall in the menus ended the game there | on; `VICTORY_TITLE_WATCHDOG=1` keeps them | zocram4cc `932517f`, `2cc75b4` |
+| Textures in use moved out of texture-pool blocks being emptied | `VICTORY_POOL_MOVE=1` | upstream PR [#31](https://github.com/lobomfz/VIctory-xmem/pull/31), Jenslee Dsouza |
+| Pool: tightest free range; the page mover no longer holds the title back; page-pool pages in the driver's tally | (see the PR) | upstream PR [#44](https://github.com/lobomfz/VIctory-xmem/pull/44), k-qno1 |
+| Mesa: `image_heap_*` / `bindless_image_*` in `nir_lower_memory_model` (faces) | — | upstream PR [#43](https://github.com/lobomfz/VIctory-xmem/pull/43) `5c2d1e9`, Austin |
+| Pixel quad reads guarded from lanes that did not run the block (glass `b37565055f2f7d3b`); in the shader cache key only when set | `VICTORY_QUAD_GUARD=1` | upstream PR [#28](https://github.com/lobomfz/VIctory-xmem/pull/28), ramc1312 |
+| Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
+
+## Measured
+
+Same PC, MangoHud log of every present, standing on a porch unless said otherwise. "Seen" counts frames that reach the
+screen at least 5 ms after the one before (a made frame shown right after a real one is seen as one).
+
+| Setup | Shown / s | Seen / s | Back to back | p99 |
+|---|---:|---:|---:|---:|
+| Output 1080p, FSR 4.1.2 from 1440×810, no frame generation | 43.8 | 43.8 | 0 % | 36 ms |
+| The same, frame generation through AMD's swap chain | 62.5 | 36.8 | 41 % | 39 ms |
+| The same, frame generation presented by us | 68.5 | 67.1 | 2 % | 27 ms |
+
+| Walk around the house, 140 s | Median | p99 | Frames over 100 ms |
+|---|---:|---:|---:|
+| xmem, Series X, 2560×1440 output | 36.6 fps | 47 ms | 0 |
+| A copy-based VIctory fork, Series S, 1080p, same PC | 25.1 fps | 129 ms | 70 |
+
+## Settings we play with
+
+```sh
+./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_LEGACY_UI=1 VICTORY_UPSCALER=7 VICTORY_FFX_SCALE=0.75 \
+  VICTORY_FFX_HOST=1 VICTORY_POOL_MOVE=1 VICTORY_FULLSCREEN=1
+# frame generation on top:  VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1
+```
+
+`VICTORY_FFX_HOST` and frame generation need `VICTORY_FIDELITYFX_DIR` pointing at AMD's signed FidelityFX SDK 2.4.0
+DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`,
+from the SDK's `signedbin`), not included here.
+
+## Known issues
+
+- **Frame generation presented by us** crashed twice on the same staircase (the card read address 0, device removed) in
+  an earlier version; a later review found slots reused before the card and the presenting thread had finished with
+  them. The slot lifetime is fixed in this branch; a long session on that staircase is still to be done.
+- **Textures** go black or flicker for a moment while the world streams in, most in the city; PR #31/#44 help partly.
+- **Series S** with xmem: the world stays black on this PC (only the interface shows).
+- In the city the title's own processor work (traffic, crowds) holds frames to ~30 at times.
+
+## Credits
+
+[VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors; [xmem](https://github.com/lobomfz/VIctory-xmem)
+by lobomfz and its contributors; zocram4cc, v.victory, claude-enjoyer-6205, MrSkelee, edsuuu, Jenslee Dsouza, k-qno1,
+Austin, ramc1312. Code in this branch was written with Claude (Anthropic) and reviewed with Codex (OpenAI).
