@@ -58,6 +58,12 @@ struct Shared {
     job: Mutex<Option<Job>>,
     moved: Condvar,
     stop: AtomicBool,
+    /// The title's running frame interval, nanoseconds, measured on its
+    /// thread at every hand-over (never from what the presenting thread
+    /// takes: when it skips slots that would feed its own slowness back).
+    interval_ns: std::sync::atomic::AtomicU64,
+    /// The last hand-over.
+    handed: Mutex<Option<Instant>>,
 }
 
 /// Frames presented by us: the slots and the presenting thread.
@@ -196,8 +202,6 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         return;
     };
-    let mut interval = Duration::from_millis(33);
-    let mut last_job: Option<Instant> = None;
     let mut last_real: Option<Instant> = None;
     let mut last_present: Option<Instant> = None;
     let (mut since, mut shown, mut real, mut made) = (Instant::now(), 0u32, 0u32, 0u32);
@@ -246,15 +250,7 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
             job.take()
         };
         let Some(job) = job else { continue };
-        // The title's rate: from the times it handed slots over (the
-        // thread's own waits must not feed it, or it slows itself down).
-        if let Some(before) = last_job {
-            let between = job.handed.saturating_duration_since(before);
-            if between < Duration::from_millis(250) {
-                interval = interval.mul_f64(0.8) + between.mul_f64(0.2);
-            }
-        }
-        last_job = Some(job.handed);
+        let interval = Duration::from_nanos(shared.interval_ns.load(Ordering::Acquire));
         wait_card(host, job.number, event);
         let slot = &slots[job.slot];
         if job.made {
@@ -331,6 +327,8 @@ impl Direct {
             job: Mutex::new(None),
             moved: Condvar::new(),
             stop: AtomicBool::new(false),
+            interval_ns: std::sync::atomic::AtomicU64::new(33_000_000),
+            handed: Mutex::new(None),
         });
         let thread = {
             let (chain, slots, shared) = (Chain(swap_chain.clone()), slots.clone(), shared.clone());
@@ -522,12 +520,25 @@ impl Host {
         copy.close();
         let number = self.execute_own(copy);
         direct.lists[index].1 = number;
+        let now = Instant::now();
+        {
+            let mut handed = direct.shared.handed.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(before) = *handed {
+                let between = now - before;
+                if between < Duration::from_millis(250) {
+                    let old = Duration::from_nanos(direct.shared.interval_ns.load(Ordering::Acquire));
+                    let new = old.mul_f64(0.85) + between.mul_f64(0.15);
+                    direct.shared.interval_ns.store(new.as_nanos() as u64, Ordering::Release);
+                }
+            }
+            *handed = Some(now);
+        }
         *direct.shared.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(Job {
             slot,
             number,
             made: made_one,
             ui: overlay.is_some(),
-            handed: Instant::now(),
+            handed: now,
         });
         direct.shared.moved.notify_all();
         true
