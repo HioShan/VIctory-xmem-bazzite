@@ -3208,6 +3208,8 @@ pub(crate) mod image_fence;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 pub mod node_test;
+// Claude Opus 5.5, CGBJ-067: frame generation presented by a thread of ours.
+mod fgdirect;
 mod panel;
 mod place;
 pub(crate) mod rec;
@@ -6983,6 +6985,9 @@ struct Presenter {
     panel: panel::Panel,
     /// The swap chain is AMD's frame generation one ([`crate::framegen`]).
     framegen: bool,
+    /// Frames made by AMD's frame generation, presented by a thread of ours
+    /// (`VICTORY_FRAMEGEN_DIRECT=1`, [`fgdirect`]); made at the first present.
+    direct: Option<fgdirect::Direct>,
 }
 
 /// The frame rate, shown in the window's caption every second and logged every
@@ -7500,9 +7505,12 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
+            // The presenting thread of frame generation (direct) stops first.
+            p.direct = None;
+            let buffers = if crate::framegen::direct::on() { fgdirect::BUFFERS_DIRECT } else { BUFFERS };
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(buffers, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
                 Ok(()) => {
@@ -7517,7 +7525,7 @@ impl Host {
                         frame,
                         "the swap chain's buffers were made again for another size or format"
                     );
-                    if p.framegen {
+                    if p.framegen || crate::framegen::direct::on() {
                         // A frame generation context is made for one size: let
                         // go, made again at the next prepare.
                         crate::framegen::display(width, height, format.0);
@@ -7541,6 +7549,17 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        // Frame generation presented by us: the frame goes to the presenting
+        // thread, which alone presents ([`fgdirect`]); one plane only.
+        if crate::framegen::direct::on() {
+            if planes.is_none() && self.present_direct(p, texture, state, (width, height), format) {
+                p.panel.frame(p.meter.line_due());
+                p.meter.record_present(p.hwnd, windows::Win32::Foundation::S_OK);
+                return Some(false);
+            }
+            // Presented here: the presenting thread must not present too.
+            p.direct = None;
+        }
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -7795,13 +7814,14 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: if crate::framegen::direct::on() { fgdirect::BUFFERS_DIRECT } else { BUFFERS },
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
             // AMD's frame generation swap chain in place of the window's,
-            // when asked for (VICTORY_FRAMEGEN=1).
-            let made = if crate::framegen::on() {
+            // when asked for (VICTORY_FRAMEGEN=1) and not presented by us
+            // (VICTORY_FRAMEGEN_DIRECT=1).
+            let made = if crate::framegen::on() && !crate::framegen::direct::on() {
                 crate::framegen::swap_chain(hwnd, &desc, &factory, &self.queue)
             } else {
                 None
@@ -7813,8 +7833,12 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
-            if framegen {
+            if framegen || crate::framegen::direct::on() {
                 crate::framegen::display(width, height, format.0);
+            }
+            if crate::framegen::direct::on() {
+                crate::framegen::direct::ACTIVE.store(true, Ordering::Release);
+                tracing::info!("frame generation (direct): frames are made by AMD's context and presented by a thread of ours");
             }
             let copy = self.new_list()?;
             copy.close();
@@ -7832,6 +7856,7 @@ impl Host {
                 composer: None,
                 panel: panel::Panel::new(),
                 framegen,
+                direct: None,
             })
         }
     }

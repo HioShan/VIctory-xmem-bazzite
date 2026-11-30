@@ -1,0 +1,414 @@
+//! Frames made by AMD's frame generation, presented by a thread of ours
+//! (`VICTORY_FRAMEGEN=1` with `VICTORY_FRAMEGEN_DIRECT=1`; Claude Opus 5.5,
+//! CGBJ-067). The library's side is [`crate::framegen::direct`]; why and how
+//! are there.
+//!
+//! [`Host::present_direct`] runs on the thread that presents the title's
+//! frame: the frame goes into a slot of ours (`real`, the panel drawn on it),
+//! the frame before it is made into the same slot (`made`), the list is sent,
+//! and the slot is handed to [`present_thread`]. That thread is the only one
+//! that presents while it runs; it is stopped before the swap chain's
+//! buffers are made again ([`Direct`]'s drop).
+
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Condvar};
+use std::time::{Duration, Instant};
+
+use super::*;
+
+/// Slots: one being filled, one being shown, one between.
+const SLOTS: usize = 3;
+/// The swap chain's buffers when frames are presented this way.
+pub(super) const BUFFERS_DIRECT: u32 = 3;
+
+/// A slot's textures: the title's frame (`real`) and the frame made between
+/// the one before and it (`made`); both rest in `COPY_SOURCE`.
+struct Slot {
+    real: ID3D12Resource,
+    made: ID3D12Resource,
+}
+
+// SAFETY: D3D12 resources are free-threaded; the slots are only read by
+// the presenting thread (copies recorded into its own lists).
+unsafe impl Send for Slot {}
+unsafe impl Sync for Slot {}
+
+/// The swap chain, moved to the presenting thread (DXGI swap chains may be
+/// used from any thread; only that thread presents while it runs).
+struct Chain(IDXGISwapChain3);
+// SAFETY: as above.
+unsafe impl Send for Chain {}
+
+/// A slot handed to the presenting thread: its list's submission, and
+/// whether a frame was made.
+struct Job {
+    slot: usize,
+    number: u64,
+    made: bool,
+}
+
+struct Shared {
+    job: Mutex<Option<Job>>,
+    moved: Condvar,
+    stop: AtomicBool,
+}
+
+/// Frames presented by us: the slots and the presenting thread.
+pub(super) struct Direct {
+    slots: Arc<Vec<Slot>>,
+    /// Lists of the title's side, each with the submission it last ran in.
+    lists: Vec<(HostList, u64)>,
+    next: usize,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.moved.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A texture of ours of the swap chain's size and format, in `COPY_SOURCE`.
+fn texture(
+    device: &ID3D12Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size.0),
+        Height: size.1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain descriptions; the out pointer is ours.
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            None,
+            &mut made,
+        )?;
+    }
+    made.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
+/// Waits until the host's fence reaches `number` (0: nothing to wait for).
+fn wait_card(host: &Host, number: u64, event: HANDLE) {
+    if number == 0 {
+        return;
+    }
+    // SAFETY: the host's fence and our event.
+    unsafe {
+        if host.fence.GetCompletedValue() >= number {
+            return;
+        }
+        if host.fence.SetEventOnCompletion(number, event).is_ok() {
+            WaitForSingleObject(event, 2000);
+        }
+    }
+}
+
+/// Waits until `until`, or until a newer slot is handed over (`true` then).
+fn wait_until(shared: &Shared, until: Instant) -> bool {
+    let mut job = shared.job.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if job.is_some() || shared.stop.load(Ordering::Acquire) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        job = shared
+            .moved
+            .wait_timeout(job, until - now)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+/// The presenting thread: for each slot handed over, the made frame at the
+/// midpoint between the last real frame and the next one expected, then the
+/// real frame half an interval later; a newer slot cuts a wait short.
+fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
+    let swap_chain = chain.0;
+    let Some(host) = host() else { return };
+    let lists: Vec<HostList> = (0..2).filter_map(|_| host.new_list().ok()).collect();
+    if lists.len() != 2 {
+        tracing::warn!("frame generation (direct): no lists for the presenting thread");
+        return;
+    }
+    for list in &lists {
+        list.close();
+    }
+    let mut flown = [0u64; 2];
+    let mut which = 0;
+    // SAFETY: a plain auto-reset event, ours.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    let mut interval = Duration::from_millis(33);
+    let mut last_job: Option<Instant> = None;
+    let mut last_real: Option<Instant> = None;
+    let (mut since, mut shown, mut real, mut made) = (Instant::now(), 0u32, 0u32, 0u32);
+    let mut show = |source: &ID3D12Resource| -> bool {
+        let list = &lists[which];
+        wait_card(host, flown[which], event);
+        // SAFETY: our swap chain (only this thread presents), our list
+        // (finished), our texture in COPY_SOURCE.
+        unsafe {
+            let index = swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                return false;
+            };
+            list.reset();
+            list.keep(source);
+            list.keep(&back);
+            let commands = &list.list;
+            commands.ResourceBarrier(&[transition(
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            commands.CopyResource(&back, source);
+            commands.ResourceBarrier(&[transition(
+                &back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )]);
+            list.close();
+            flown[which] = host.execute_own(list);
+            which ^= 1;
+            drop(back);
+            swap_chain.Present(0, DXGI_PRESENT(0)).is_ok()
+        }
+    };
+    tracing::info!("frame generation (direct): presenting thread started");
+    loop {
+        let job = {
+            let mut job = shared.job.lock().unwrap_or_else(|e| e.into_inner());
+            while job.is_none() && !shared.stop.load(Ordering::Acquire) {
+                job = shared.moved.wait(job).unwrap_or_else(|e| e.into_inner());
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+            job.take()
+        };
+        let Some(job) = job else { continue };
+        let now = Instant::now();
+        if let Some(before) = last_job {
+            let between = now - before;
+            if between < Duration::from_millis(250) {
+                interval = interval.mul_f64(0.8) + between.mul_f64(0.2);
+            }
+        }
+        last_job = Some(now);
+        wait_card(host, job.number, event);
+        let slot = &slots[job.slot];
+        if job.made {
+            // The made frame at the midpoint after the last real one.
+            let cut = last_real.is_some_and(|at| wait_until(&shared, at + interval / 2));
+            if !cut && show(&slot.made) {
+                shown += 1;
+                made += 1;
+                let at = Instant::now();
+                // The real frame half an interval after it (sooner if a
+                // newer slot waits).
+                wait_until(&shared, at + interval / 2);
+            }
+        }
+        if show(&slot.real) {
+            shown += 1;
+            real += 1;
+            last_real = Some(Instant::now());
+        }
+        let seconds = since.elapsed().as_secs_f64();
+        if seconds >= 1.0 {
+            crate::framegen::direct::count_shown(shown, real, made, seconds);
+            (since, shown, real, made) = (Instant::now(), 0, 0, 0);
+        }
+    }
+    for (which, list) in lists.iter().enumerate() {
+        wait_card(host, flown[which], event);
+        let _ = list;
+    }
+    // SAFETY: our event.
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+    }
+    tracing::info!("frame generation (direct): presenting thread stopped");
+}
+
+impl Direct {
+    /// Slots of `size` in `format` and the presenting thread on `swap_chain`.
+    pub(super) fn new(
+        host: &Host,
+        swap_chain: &IDXGISwapChain3,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<Direct> {
+        let mut slots = Vec::with_capacity(SLOTS);
+        for _ in 0..SLOTS {
+            slots.push(Slot {
+                real: texture(&host.device, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?,
+                made: texture(&host.device, size, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?,
+            });
+        }
+        let slots = Arc::new(slots);
+        let shared = Arc::new(Shared {
+            job: Mutex::new(None),
+            moved: Condvar::new(),
+            stop: AtomicBool::new(false),
+        });
+        let thread = {
+            let (chain, slots, shared) = (Chain(swap_chain.clone()), slots.clone(), shared.clone());
+            std::thread::Builder::new()
+                .name("victory-fg-present".into())
+                .spawn(move || present_thread(chain, slots, shared))
+                .ok()
+        };
+        tracing::info!(width = size.0, height = size.1, format = format.0, "frame generation (direct): slots made");
+        Ok(Direct {
+            slots,
+            lists: Vec::new(),
+            next: 0,
+            size,
+            format,
+            shared,
+            thread,
+        })
+    }
+
+    pub(super) fn fits(&self, size: (u32, u32), format: DXGI_FORMAT) -> bool {
+        self.size == size && self.format == format
+    }
+}
+
+impl Host {
+    /// Presents the title's `texture` (in `state`, left in it) through
+    /// [`Direct`]: into a slot, the frame before made, handed to the
+    /// presenting thread. `false` if it could not (presented as before then).
+    pub(super) fn present_direct(
+        &self,
+        p: &mut Presenter,
+        texture: &ID3D12Resource,
+        state: D3D12_RESOURCE_STATES,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> bool {
+        if p.direct.as_ref().is_some_and(|d| !d.fits(size, format)) {
+            p.direct = None;
+        }
+        if p.direct.is_none() {
+            match Direct::new(self, &p.swap_chain, size, format) {
+                Ok(d) => p.direct = Some(d),
+                Err(e) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!(error = %e, "frame generation (direct): no slots; presented as before"));
+                    return false;
+                }
+            }
+        }
+        let Some(direct) = p.direct.as_mut() else { return false };
+        let slot = direct.next;
+        direct.next = (direct.next + 1) % SLOTS;
+        let (real, made) = (&direct.slots[slot].real, &direct.slots[slot].made);
+        // A list whose last run has finished, or a new one.
+        // SAFETY: the host's fence.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        let index = match direct.lists.iter().position(|(_, ran)| *ran <= done) {
+            Some(i) => i,
+            None => {
+                let Ok(list) = self.new_list() else { return false };
+                list.close();
+                direct.lists.push((list, 0));
+                direct.lists.len() - 1
+            }
+        };
+        let copy = &direct.lists[index].0;
+        copy.reset();
+        let frame = crate::framegen::direct::take_frame();
+        let made_one;
+        // SAFETY: an open list of ours; live textures in the states named.
+        unsafe {
+            copy.keep(texture);
+            copy.keep(real);
+            copy.keep(made);
+            let list = &copy.list;
+            let mut pre = vec![transition(
+                real,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )];
+            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            }
+            list.ResourceBarrier(&pre);
+            list.CopyResource(real, texture);
+            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+            }
+            // The panel goes on the frame (the made one carries it too).
+            p.panel.draw(self, copy, real, size, format);
+            list.ResourceBarrier(&[
+                transition(
+                    real,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ),
+                transition(
+                    made,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+            ]);
+            made_one = crate::framegen::direct::record(&copy.list, real, made, size, frame);
+            copy.list.ResourceBarrier(&[
+                transition(
+                    real,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+                transition(
+                    made,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+            ]);
+        }
+        copy.close();
+        let number = self.execute_own(copy);
+        direct.lists[index].1 = number;
+        *direct.shared.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(Job {
+            slot,
+            number,
+            made: made_one,
+        });
+        direct.shared.moved.notify_all();
+        true
+    }
+}

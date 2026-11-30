@@ -17,11 +17,13 @@
 //! interpolation being work of its own on the same card. It does not make the
 //! title faster: a 4 fps run shows ~8 fps.
 
+pub mod direct;
+
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
 };
@@ -454,7 +456,8 @@ pub fn prepare(
     camera: [f32; 4],
 ) {
     if FAILED.load(Ordering::Relaxed)
-        || SWAP_CHAIN_CONTEXT.load(Ordering::Acquire).is_null()
+        || (SWAP_CHAIN_CONTEXT.load(Ordering::Acquire).is_null()
+            && !direct::ACTIVE.load(Ordering::Acquire))
         || depth.resource.is_null()
         || motion_vectors.resource.is_null()
     {
