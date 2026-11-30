@@ -7751,7 +7751,8 @@ impl Host {
             if p.framegen {
                 crate::framegen::before_present();
             }
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let sync = if p.framegen { crate::framegen::sync_interval() } else { 0 };
+            let status = p.swap_chain.Present(sync, DXGI_PRESENT(0));
             if p.framegen {
                 crate::framegen::after_present(p.swap_chain.GetLastPresentCount().ok());
             }

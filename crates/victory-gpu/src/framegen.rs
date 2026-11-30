@@ -66,6 +66,61 @@ const DISPATCH_FRAMEGEN_PREPARE_V2: u64 = 0x0002_000c;
 const CREATE_SWAP_CHAIN_FOR_HWND: u64 = 0x0003_0006;
 const DISPATCH_SWAP_CHAIN_WAIT_FOR_PRESENTS: u64 = 0x0003_0007;
 const CREATE_SWAP_CHAIN_VERSION: u64 = 0x0003_000b;
+/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12` and its key
+/// `FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING` (SDK 2.4).
+const CONFIGURE_SWAP_CHAIN_KEY_VALUE: u64 = 0x0003_0008;
+const KEY_FRAME_PACING_TUNING: u64 = 2;
+
+/// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12`.
+#[repr(C)]
+struct KeyValue {
+    header: Header,
+    key: u64,
+    u64: u64,
+    ptr: *mut std::ffi::c_void,
+}
+
+/// `FfxApiSwapchainFramePacingTuning`.
+#[repr(C)]
+struct PacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_for_single_object_on_fence: bool,
+}
+
+// Claude Opus 5.5, CGBJ-066. Switches for the pacing of generated frames: on a 30.11 test game the
+// generated frame was shown 0-1 ms after the real one and the next pair ~38 ms later (MangoHud), so
+// ~25 frames a second were seen though ~50 were presented.
+/// `VICTORY_FRAMEGEN_ASYNC=1`: generation work on an async compute queue (the
+/// context made with async workload support, configured to allow it).
+fn async_workloads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_ASYNC").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_FRAMEGEN_VSYNC=1`: the frame generation swap chain is presented
+/// with a sync interval of 1 (each frame on its own refresh), else 0.
+pub fn sync_interval() -> u32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    u32::from(*ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_VSYNC").is_some_and(|v| v == "1")))
+}
+
+/// `VICTORY_FRAMEGEN_PACING=<safety ms>,<variance>,<hybrid spin 0|1>,<spin time>`:
+/// the swap chain's frame pacing tuning (the SDK's defaults: 0.1, 0.1, 0, 2).
+fn pacing_tuning() -> Option<PacingTuning> {
+    let raw = std::env::var("VICTORY_FRAMEGEN_PACING").ok()?;
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    let num = |i: usize, d: f32| parts.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+    Some(PacingTuning {
+        safety_margin_ms: num(0, 0.1),
+        variance_factor: num(1, 0.1).clamp(0.0, 1.0),
+        allow_hybrid_spin: num(2, 0.0) != 0.0,
+        hybrid_spin_time: num(3, 2.0).max(1.0) as u32,
+        allow_wait_for_single_object_on_fence: false,
+    })
+}
 const BACKEND_DX12: u64 = 2;
 /// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` of SDK 2.4 (4.0.0).
 const SWAP_CHAIN_VERSION: u32 = 4 << 22;
@@ -330,7 +385,30 @@ pub fn swap_chain(
     // SAFETY: the swap chain the SDK made, with a reference for us.
     let swap_chain = unsafe { IDXGISwapChain4::from_raw(out) };
     SWAP_CHAIN.store(out, Ordering::Release);
-    tracing::info!("presenting through AMD's frame generation swap chain");
+    tracing::info!(
+        async_workloads = async_workloads(),
+        sync_interval = sync_interval(),
+        "presenting through AMD's frame generation swap chain"
+    );
+    if let Some(mut tuning) = pacing_tuning() {
+        let mut kv = KeyValue {
+            header: header(CONFIGURE_SWAP_CHAIN_KEY_VALUE),
+            key: KEY_FRAME_PACING_TUNING,
+            u64: 0,
+            ptr: (&raw mut tuning).cast(),
+        };
+        // SAFETY: the SDK's call on the swap chain context it made; the
+        // tuning is copied by the call.
+        let r = unsafe { (api.configure)(SWAP_CHAIN_CONTEXT.as_ptr(), (&raw mut kv).cast()) };
+        tracing::info!(
+            r,
+            safety_margin_ms = tuning.safety_margin_ms,
+            variance_factor = tuning.variance_factor,
+            hybrid_spin = tuning.allow_hybrid_spin,
+            spin_time = tuning.hybrid_spin_time,
+            "frame generation: frame pacing tuned (VICTORY_FRAMEGEN_PACING)"
+        );
+    }
     swap_chain.cast().ok()
 }
 
@@ -443,7 +521,7 @@ fn create(api: &Api, fg: &Framegen) -> bool {
             kind: CREATE_FRAMEGEN,
             next: (&raw mut dx12).cast(),
         },
-        flags: fg.upscale_flags & 0b1_1110,
+        flags: fg.upscale_flags & 0b1_1110 | u32::from(async_workloads()),
         display: fg.display,
         max_render: fg.max_render,
         format: fg.format,
@@ -486,7 +564,7 @@ fn configure(api: &Api, fg: &Framegen, frame: u64, enabled: bool) {
         generate_callback: Some(generate),
         generate_context: CONTEXT.as_ptr().cast(),
         enabled,
-        async_workloads: false,
+        async_workloads: async_workloads(),
         hudless: NO_RESOURCE,
         flags: 0,
         only_generated: false,

@@ -967,11 +967,18 @@ impl GdiSurface {
                 format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
             }
         };
+        // Claude Opus 5.5, CGBJ-066: frame generation's state (was always "FG:OFF"):
+        // on, with the frames presented a second (real and generated).
+        let fg = match crate::framegen::shown_fps() {
+            Some(shown) => format!("FG:ON {shown:.0}"),
+            None if crate::framegen::on() => "FG:ON".to_string(),
+            None => "FG:OFF".to_string(),
+        };
         let badge = if compact {
-            format!("{} | FG:OFF", sizes(s.upscaler.short))
+            format!("{} | {fg}", sizes(s.upscaler.short))
         } else {
             format!(
-                "VIctory {} | {} | {} | FG:OFF",
+                "VIctory {} | {} | {} | {fg}",
                 env!("VICTORY_BUILD"),
                 s.mode_tag,
                 sizes(s.upscaler.name)
