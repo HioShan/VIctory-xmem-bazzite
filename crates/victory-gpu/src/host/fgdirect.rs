@@ -520,6 +520,9 @@ impl Host {
         copy.close();
         let number = self.execute_own(copy);
         direct.lists[index].1 = number;
+        if made_one {
+            crate::framegen::direct::generated(frame, number);
+        }
         let now = Instant::now();
         {
             let mut handed = direct.shared.handed.lock().unwrap_or_else(|e| e.into_inner());

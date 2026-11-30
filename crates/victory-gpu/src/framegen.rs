@@ -467,6 +467,9 @@ pub fn prepare(
     if PREPARED.swap(frame + 1, Ordering::AcqRel) == frame + 1 {
         return;
     }
+    if direct::ACTIVE.load(Ordering::Acquire) {
+        direct::gate(frame);
+    }
     let Some(api) = api() else { return };
     let fg = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());
     if CONTEXT.load(Ordering::Acquire).is_null() && !create(api, &fg) {

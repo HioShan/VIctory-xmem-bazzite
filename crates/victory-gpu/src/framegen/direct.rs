@@ -94,6 +94,34 @@ fn described(resource: &ID3D12Resource, state: u32, usage: u32) -> Resource {
     }
 }
 
+/// The submissions that ran the last frames' generation, with their frame
+/// identifiers (a ring of four).
+static GENERATED: std::sync::Mutex<[(u64, u64); 4]> = std::sync::Mutex::new([(u64::MAX, 0); 4]);
+
+/// Frame `frame`'s generation was sent in submission `number`.
+pub(crate) fn generated(frame: u64, number: u64) {
+    GENERATED.lock().unwrap_or_else(|e| e.into_inner())[(frame % 4) as usize] = (frame, number);
+}
+
+/// Before the library records anything of frame `frame` (its preparation on
+/// the title's list, its generation on ours): the generation of frame
+/// `frame - 2` has run on the card. The library keeps about two frames of
+/// its own textures and descriptors; xmem sends work far ahead (16
+/// submissions when the world streams in), and without this the library
+/// wrote over what the card was still to read (30.11 23:17 and 23:20: the
+/// card read address 0, device removed, twice on the stairs to the car,
+/// never without frame generation).
+pub(crate) fn gate(frame: u64) {
+    if frame < 2 {
+        return;
+    }
+    let want = frame - 2;
+    let (tagged, number) = GENERATED.lock().unwrap_or_else(|e| e.into_inner())[(want % 4) as usize];
+    if tagged == want {
+        crate::host::wait_submission(number);
+    }
+}
+
 /// The frame about to be handed over: its identifier (the one the title's
 /// upscale prepared it with), then the next one.
 pub(crate) fn take_frame() -> u64 {
@@ -118,6 +146,7 @@ pub(crate) fn record(
     if CONTEXT.load(Ordering::Acquire).is_null() {
         return false;
     }
+    gate(frame);
     let rect = [0, 0, size.0 as i32, size.1 as i32];
     let configure = ConfigureFramegen {
         header: header(CONFIGURE_FRAMEGEN),

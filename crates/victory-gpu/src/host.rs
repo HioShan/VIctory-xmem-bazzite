@@ -713,6 +713,28 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+/// Waits until the host's submission `number` has run on the card (0: none
+/// to wait for); at most two seconds. For frame generation presented by us,
+/// which must not record over work of the library's still to run
+/// ([`crate::framegen::direct::gate`]). (Claude Opus 5.5, CGBJ-067.)
+pub(crate) fn wait_submission(number: u64) {
+    let Some(host) = host() else { return };
+    if number == 0 {
+        return;
+    }
+    // SAFETY: the host's fence; an event of our own, closed after.
+    unsafe {
+        if host.fence.GetCompletedValue() >= number {
+            return;
+        }
+        let Ok(event) = CreateEventW(None, false, false, None) else { return };
+        if host.fence.SetEventOnCompletion(number, event).is_ok() {
+            WaitForSingleObject(event, 2000);
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+    }
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
