@@ -246,14 +246,15 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
             job.take()
         };
         let Some(job) = job else { continue };
-        let now = Instant::now();
+        // The title's rate: from the times it handed slots over (the
+        // thread's own waits must not feed it, or it slows itself down).
         if let Some(before) = last_job {
-            let between = now - before;
+            let between = job.handed.saturating_duration_since(before);
             if between < Duration::from_millis(250) {
                 interval = interval.mul_f64(0.8) + between.mul_f64(0.2);
             }
         }
-        last_job = Some(now);
+        last_job = Some(job.handed);
         wait_card(host, job.number, event);
         let slot = &slots[job.slot];
         if job.made {
