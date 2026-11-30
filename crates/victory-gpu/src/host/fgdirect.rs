@@ -136,7 +136,26 @@ fn wait_card(host: &Host, number: u64, event: HANDLE) {
     }
 }
 
+/// Sleeps until `until`, the last half millisecond spun.
+fn sleep_until(until: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= until {
+            return;
+        }
+        let left = until - now;
+        if left > Duration::from_micros(1500) {
+            std::thread::sleep(left - Duration::from_micros(1000));
+        } else if left > Duration::from_micros(500) {
+            std::thread::sleep(Duration::from_micros(200));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 /// Waits until `until`, or until a newer slot is handed over (`true` then).
+#[allow(dead_code)]
 fn wait_until(shared: &Shared, until: Instant) -> bool {
     let mut job = shared.job.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -235,15 +254,21 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
         wait_card(host, job.number, event);
         let slot = &slots[job.slot];
         if job.made {
-            // The made frame at the midpoint after the last real one.
-            let cut = last_real.is_some_and(|at| wait_until(&shared, at + interval / 2));
-            if !cut && show(if job.ui { &slot.made_ui } else { &slot.made }) {
+            // The made frame at the midpoint after the last real one (at once
+            // if the card had it ready later than that); never dropped for a
+            // newer slot, which would leave the pair back to back.
+            if let Some(at) = last_real {
+                sleep_until(at + interval / 2);
+            }
+            if show(if job.ui { &slot.made_ui } else { &slot.made }) {
                 shown += 1;
                 made += 1;
                 let at = Instant::now();
-                // The real frame half an interval after it (sooner if a
-                // newer slot waits).
-                wait_until(&shared, at + interval / 2);
+                // The real frame half an interval after it; a quarter when a
+                // newer slot already waits (behind: catch up without a pair
+                // back to back).
+                let behind = shared.job.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                sleep_until(at + if behind { interval / 4 } else { interval / 2 });
             }
         }
         if show(&slot.real) {
