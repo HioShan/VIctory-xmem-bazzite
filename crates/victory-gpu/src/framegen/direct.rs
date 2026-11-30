@@ -147,6 +147,15 @@ pub(crate) fn record(
         return false;
     }
     gate(frame);
+    // One call into the library at a time: the title's thread records the
+    // preparation (under this lock, `super::prepare`) while this one records
+    // the generation; AMD's context is not to be called from two threads at
+    // once. Without it two lists failed to close at the same moment
+    // (E_INVALIDARG, 01.12 02:14) and, earlier, the card read address 0.
+    let _calls = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());
+    if CONTEXT.load(Ordering::Acquire).is_null() {
+        return false;
+    }
     let rect = [0, 0, size.0 as i32, size.1 as i32];
     let configure = ConfigureFramegen {
         header: header(CONFIGURE_FRAMEGEN),
