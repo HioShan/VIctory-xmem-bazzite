@@ -26,6 +26,9 @@ pub(super) const BUFFERS_DIRECT: u32 = 3;
 struct Slot {
     real: ID3D12Resource,
     made: ID3D12Resource,
+    /// With two planes: the made frame with the interface laid over it
+    /// (what is shown); with one, unused.
+    made_ui: ID3D12Resource,
 }
 
 // SAFETY: D3D12 resources are free-threaded; the slots are only read by
@@ -45,6 +48,8 @@ struct Job {
     slot: usize,
     number: u64,
     made: bool,
+    /// The made frame is shown from `made_ui` (two planes), else `made`.
+    ui: bool,
 }
 
 struct Shared {
@@ -232,7 +237,7 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
         if job.made {
             // The made frame at the midpoint after the last real one.
             let cut = last_real.is_some_and(|at| wait_until(&shared, at + interval / 2));
-            if !cut && show(&slot.made) {
+            if !cut && show(if job.ui { &slot.made_ui } else { &slot.made }) {
                 shown += 1;
                 made += 1;
                 let at = Instant::now();
@@ -276,6 +281,7 @@ impl Direct {
             slots.push(Slot {
                 real: texture(&host.device, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?,
                 made: texture(&host.device, size, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?,
+                made_ui: texture(&host.device, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?,
             });
         }
         let slots = Arc::new(slots);
@@ -308,18 +314,30 @@ impl Direct {
     }
 }
 
+/// The interface plane of a two-plane frame: the texture, its state, and the
+/// view formats of the base plane and of it.
+pub(super) type Overlay<'a> = (&'a ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT, DXGI_FORMAT);
+
+const COMPOSE_BASE: usize = 64;
+
 impl Host {
     /// Presents the title's `texture` (in `state`, left in it) through
     /// [`Direct`]: into a slot, the frame before made, handed to the
-    /// presenting thread. `false` if it could not (presented as before then).
+    /// presenting thread. With an `overlay` (the interface plane) the frame
+    /// is made from the base plane alone and the interface laid over both
+    /// frames. `false` if it could not (presented as before then).
     pub(super) fn present_direct(
         &self,
         p: &mut Presenter,
         texture: &ID3D12Resource,
         state: D3D12_RESOURCE_STATES,
+        overlay: Option<Overlay<'_>>,
         size: (u32, u32),
         format: DXGI_FORMAT,
     ) -> bool {
+        if overlay.is_some() && p.composer.is_none() {
+            return false;
+        }
         if p.direct.as_ref().is_some_and(|d| !d.fits(size, format)) {
             p.direct = None;
         }
@@ -336,7 +354,6 @@ impl Host {
         let Some(direct) = p.direct.as_mut() else { return false };
         let slot = direct.next;
         direct.next = (direct.next + 1) % SLOTS;
-        let (real, made) = (&direct.slots[slot].real, &direct.slots[slot].made);
         // A list whose last run has finished, or a new one.
         // SAFETY: the host's fence.
         let done = unsafe { self.fence.GetCompletedValue() };
@@ -351,54 +368,114 @@ impl Host {
         };
         let copy = &direct.lists[index].0;
         copy.reset();
+        let textures = &direct.slots[slot];
+        let (real, made, made_ui) = (&textures.real, &textures.made, &textures.made_ui);
         let frame = crate::framegen::direct::take_frame();
         let made_one;
+        const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+        );
         // SAFETY: an open list of ours; live textures in the states named.
         unsafe {
-            copy.keep(texture);
-            copy.keep(real);
-            copy.keep(made);
+            for t in [texture, real, made, made_ui] {
+                copy.keep(t);
+            }
             let list = &copy.list;
-            let mut pre = vec![transition(
-                real,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )];
-            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            match overlay {
+                Some((over, over_state, base_fmt, over_fmt)) => {
+                    copy.keep(over);
+                    // The base plane is read by the composer and the
+                    // library; the interface by the composer.
+                    let mut pre = vec![
+                        transition(real, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                        transition(made, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    ];
+                    if state != READ {
+                        pre.push(transition(texture, state, READ));
+                    }
+                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                    }
+                    list.ResourceBarrier(&pre);
+                    let Some(composer) = p.composer.as_mut() else { return false };
+                    if composer
+                        .record(self, COMPOSE_BASE + 2 * slot, list, [(texture, base_fmt), (over, over_fmt)], real, size)
+                        .is_err()
+                    {
+                        copy.close();
+                        return false;
+                    }
+                    made_one = crate::framegen::direct::record(list, texture, made, size, frame);
+                    let mut mid = vec![
+                        transition(real, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+                        transition(made, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    ];
+                    if made_one {
+                        mid.push(transition(made_ui, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                    }
+                    list.ResourceBarrier(&mid);
+                    if made_one {
+                        let made_fmt = crate::compose::view(&made.GetDesc()).unwrap_or(base_fmt);
+                        let laid = composer.record(
+                            self,
+                            COMPOSE_BASE + 2 * slot + 1,
+                            list,
+                            [(made, made_fmt), (over, over_fmt)],
+                            made_ui,
+                            size,
+                        );
+                        list.ResourceBarrier(&[transition(
+                            made_ui,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        if laid.is_ok() {
+                            p.panel.draw(self, copy, made_ui, size, format);
+                        }
+                    }
+                    p.panel.draw(self, copy, real, size, format);
+                    let mut post = vec![
+                        transition(real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(made, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    ];
+                    if made_one {
+                        post.push(transition(made_ui, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                    }
+                    if state != READ {
+                        post.push(transition(texture, READ, state));
+                    }
+                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
+                    }
+                    copy.list.ResourceBarrier(&post);
+                }
+                None => {
+                    let mut pre = vec![transition(
+                        real,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )];
+                    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                        pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                    }
+                    list.ResourceBarrier(&pre);
+                    list.CopyResource(real, texture);
+                    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                        list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+                    }
+                    // The panel goes on the frame (the made one carries it too).
+                    p.panel.draw(self, copy, real, size, format);
+                    copy.list.ResourceBarrier(&[
+                        transition(real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        transition(made, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    ]);
+                    made_one = crate::framegen::direct::record(&copy.list, real, made, size, frame);
+                    copy.list.ResourceBarrier(&[
+                        transition(real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(made, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    ]);
+                }
             }
-            list.ResourceBarrier(&pre);
-            list.CopyResource(real, texture);
-            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
-            }
-            // The panel goes on the frame (the made one carries it too).
-            p.panel.draw(self, copy, real, size, format);
-            list.ResourceBarrier(&[
-                transition(
-                    real,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                ),
-                transition(
-                    made,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                ),
-            ]);
-            made_one = crate::framegen::direct::record(&copy.list, real, made, size, frame);
-            copy.list.ResourceBarrier(&[
-                transition(
-                    real,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-                transition(
-                    made,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-            ]);
         }
         copy.close();
         let number = self.execute_own(copy);
@@ -407,6 +484,7 @@ impl Host {
             slot,
             number,
             made: made_one,
+            ui: overlay.is_some(),
         });
         direct.shared.moved.notify_all();
         true

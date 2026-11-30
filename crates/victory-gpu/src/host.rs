@@ -7552,7 +7552,7 @@ impl Host {
         // Frame generation presented by us: the frame goes to the presenting
         // thread, which alone presents ([`fgdirect`]); one plane only.
         if crate::framegen::direct::on() {
-            if planes.is_none() && self.present_direct(p, texture, state, (width, height), format) {
+            if self.present_direct(p, texture, state, planes, (width, height), format) {
                 p.panel.frame(p.meter.line_due());
                 p.meter.record_present(p.hwnd, windows::Win32::Foundation::S_OK);
                 return Some(false);

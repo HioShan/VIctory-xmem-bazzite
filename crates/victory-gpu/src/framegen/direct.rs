@@ -80,7 +80,9 @@ fn described(resource: &ID3D12Resource, state: u32, usage: u32) -> Resource {
         resource: resource.as_raw(),
         description: [
             TEXTURE_2D,
-            surface_format(desc.Format.0),
+            // A typeless texture (the title's planes) as the view the
+            // composer reads it with.
+            surface_format(crate::compose::view(&desc).map_or(desc.Format.0, |f| f.0)),
             desc.Width as u32,
             desc.Height,
             1,
