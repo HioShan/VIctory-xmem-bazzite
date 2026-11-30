@@ -139,7 +139,7 @@ pub(crate) fn record(
     size: (u32, u32),
     frame: u64,
 ) -> bool {
-    if FAILED.load(Ordering::Relaxed) || PREPARED.load(Ordering::Acquire) != frame + 1 {
+    if FAILED.load(Ordering::Relaxed) || READY.load(Ordering::Acquire) != frame + 1 {
         return false;
     }
     let Some(api) = api() else { return false };

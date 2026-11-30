@@ -248,6 +248,10 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// The last frame prepared, plus one.
 static PREPARED: AtomicU64 = AtomicU64::new(0);
+/// The last frame whose preparation was recorded (dispatch accepted), plus
+/// one: what frame generation presented by us may generate from (PREPARED
+/// is only the claim). (Claude Opus 5.5, CGBJ-069, after Codex's audit.)
+static READY: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `VICTORY_FRAMEGEN=1` asks for frame generation, with the PC
 /// FidelityFX build (`VICTORY_FIDELITYFX_DIR`) to feed it.
@@ -430,12 +434,16 @@ pub fn display(width: u32, height: u32, format: i32) {
     }
     configure(api, &fg, FRAME.load(Ordering::Acquire), false);
     let wait = header(DISPATCH_SWAP_CHAIN_WAIT_FOR_PRESENTS);
-    // SAFETY: the SDK's calls on the contexts it made.
+    // SAFETY: the SDK's calls on the contexts it made. With frame generation
+    // presented by us there is no AMD swap chain to wait for: its presenting
+    // thread is stopped and the card settled before the buffers change.
     unsafe {
-        (api.dispatch)(
-            SWAP_CHAIN_CONTEXT.as_ptr(),
-            (&raw const wait).cast(),
-        );
+        if !SWAP_CHAIN_CONTEXT.load(Ordering::Acquire).is_null() {
+            (api.dispatch)(
+                SWAP_CHAIN_CONTEXT.as_ptr(),
+                (&raw const wait).cast(),
+            );
+        }
         (api.destroy)(CONTEXT.as_ptr(), std::ptr::null());
     }
     CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
@@ -496,6 +504,8 @@ pub fn prepare(
     let r = unsafe { (api.dispatch)(CONTEXT.as_ptr(), (&raw const prepare).cast()) };
     if r != OK {
         PREPARED.store(0, Ordering::Release);
+    } else {
+        READY.store(frame + 1, Ordering::Release);
     }
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {

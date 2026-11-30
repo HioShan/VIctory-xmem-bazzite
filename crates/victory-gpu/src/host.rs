@@ -717,6 +717,31 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// to wait for); at most two seconds. For frame generation presented by us,
 /// which must not record over work of the library's still to run
 /// ([`crate::framegen::direct::gate`]). (Claude Opus 5.5, CGBJ-067.)
+/// As [`wait_submission`], `false` if the wait failed or timed out or the
+/// device is gone (its fence reads `u64::MAX`).
+pub(crate) fn wait_submission_ok(number: u64) -> bool {
+    let Some(host) = host() else { return false };
+    if number == 0 {
+        return true;
+    }
+    // SAFETY: the host's fence; an event of our own, closed after.
+    unsafe {
+        let done = host.fence.GetCompletedValue();
+        if done == u64::MAX {
+            return false;
+        }
+        if done >= number {
+            return true;
+        }
+        let Ok(event) = CreateEventW(None, false, false, None) else { return false };
+        let waited = host.fence.SetEventOnCompletion(number, event).is_ok()
+            && WaitForSingleObject(event, 2000) == windows::Win32::Foundation::WAIT_OBJECT_0;
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        let done = host.fence.GetCompletedValue();
+        waited && done != u64::MAX && done >= number
+    }
+}
+
 pub(crate) fn wait_submission(number: u64) {
     let Some(host) = host() else { return };
     if number == 0 {

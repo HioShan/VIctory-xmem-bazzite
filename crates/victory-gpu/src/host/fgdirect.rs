@@ -64,6 +64,16 @@ struct Shared {
     interval_ns: std::sync::atomic::AtomicU64,
     /// The last hand-over.
     handed: Mutex<Option<Instant>>,
+    /// Per slot: the presenting thread holds it (took its job, last copy not
+    /// sent yet), and the submission of its last copy out of it. A slot is
+    /// written again only when neither the card nor the thread may still
+    /// read it. (Claude Opus 5.5, CGBJ-069, after Codex's audit FG-01.)
+    held: [AtomicBool; SLOTS],
+    read: [std::sync::atomic::AtomicU64; SLOTS],
+    /// The presenting thread is up (it set this before its loop).
+    alive: AtomicBool,
+    /// A wait on the card failed or timed out: frame generation stops.
+    broken: AtomicBool,
 }
 
 /// Frames presented by us: the slots and the presenting thread.
@@ -71,6 +81,8 @@ pub(super) struct Direct {
     slots: Arc<Vec<Slot>>,
     /// Lists of the title's side, each with the submission it last ran in.
     lists: Vec<(HostList, u64)>,
+    /// Per slot: the submission of the list that last wrote it.
+    written: [u64; SLOTS],
     next: usize,
     size: (u32, u32),
     format: DXGI_FORMAT,
@@ -128,19 +140,30 @@ fn texture(
     made.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
-/// Waits until the host's fence reaches `number` (0: nothing to wait for).
-fn wait_card(host: &Host, number: u64, event: HANDLE) {
+/// Waits until the host's fence reaches `number` (0: nothing to wait for);
+/// `false` if it did not within two seconds or the fence failed (the device
+/// is likely gone: `u64::MAX` is what a removed device's fence reads).
+fn wait_card(host: &Host, number: u64, event: HANDLE) -> bool {
     if number == 0 {
-        return;
+        return true;
     }
     // SAFETY: the host's fence and our event.
     unsafe {
-        if host.fence.GetCompletedValue() >= number {
-            return;
+        let done = host.fence.GetCompletedValue();
+        if done == u64::MAX {
+            return false;
         }
-        if host.fence.SetEventOnCompletion(number, event).is_ok() {
-            WaitForSingleObject(event, 2000);
+        if done >= number {
+            return true;
         }
+        if host.fence.SetEventOnCompletion(number, event).is_err() {
+            return false;
+        }
+        if WaitForSingleObject(event, 2000) != windows::Win32::Foundation::WAIT_OBJECT_0 {
+            return false;
+        }
+        let done = host.fence.GetCompletedValue();
+        done != u64::MAX && done >= number
     }
 }
 
@@ -205,9 +228,12 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
     let mut last_real: Option<Instant> = None;
     let mut last_present: Option<Instant> = None;
     let (mut since, mut shown, mut real, mut made) = (Instant::now(), 0u32, 0u32, 0u32);
-    let mut show = |source: &ID3D12Resource| -> bool {
+    let mut show = |source: &ID3D12Resource, slot: usize| -> bool {
         let list = &lists[which];
-        wait_card(host, flown[which], event);
+        if !wait_card(host, flown[which], event) {
+            shared.broken.store(true, Ordering::Release);
+            return false;
+        }
         // SAFETY: our swap chain (only this thread presents), our list
         // (finished), our texture in COPY_SOURCE.
         unsafe {
@@ -232,11 +258,13 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
             )]);
             list.close();
             flown[which] = host.execute_own(list);
+            shared.read[slot].fetch_max(flown[which], Ordering::AcqRel);
             which ^= 1;
             drop(back);
             swap_chain.Present(0, DXGI_PRESENT(0)).is_ok()
         }
     };
+    shared.alive.store(true, Ordering::Release);
     tracing::info!("frame generation (direct): presenting thread started");
     loop {
         let job = {
@@ -247,11 +275,21 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
             if shared.stop.load(Ordering::Acquire) {
                 break;
             }
-            job.take()
+            let taken = job.take();
+            // Held from the moment it is taken, under the same lock the
+            // title's side picks slots under.
+            if let Some(taken) = &taken {
+                shared.held[taken.slot].store(true, Ordering::Release);
+            }
+            taken
         };
         let Some(job) = job else { continue };
         let interval = Duration::from_nanos(shared.interval_ns.load(Ordering::Acquire));
-        wait_card(host, job.number, event);
+        if !wait_card(host, job.number, event) {
+            shared.broken.store(true, Ordering::Release);
+            shared.held[job.slot].store(false, Ordering::Release);
+            break;
+        }
         let slot = &slots[job.slot];
         if job.made {
             // The made frame at the midpoint after the last real one (at once
@@ -265,7 +303,7 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
                 }
                 sleep_until(target);
             }
-            if show(if job.ui { &slot.made_ui } else { &slot.made }) {
+            if show(if job.ui { &slot.made_ui } else { &slot.made }, job.slot) {
                 shown += 1;
                 made += 1;
                 let at = Instant::now();
@@ -282,7 +320,9 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
         if let Some(any) = last_present {
             sleep_until(any + interval / 4);
         }
-        if show(&slot.real) {
+        let real_shown = show(&slot.real, job.slot);
+        shared.held[job.slot].store(false, Ordering::Release);
+        if real_shown {
             shown += 1;
             real += 1;
             let at = Instant::now();
@@ -329,6 +369,10 @@ impl Direct {
             stop: AtomicBool::new(false),
             interval_ns: std::sync::atomic::AtomicU64::new(33_000_000),
             handed: Mutex::new(None),
+            held: [const { AtomicBool::new(false) }; SLOTS],
+            read: [const { std::sync::atomic::AtomicU64::new(0) }; SLOTS],
+            alive: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
         });
         let thread = {
             let (chain, slots, shared) = (Chain(swap_chain.clone()), slots.clone(), shared.clone());
@@ -337,10 +381,14 @@ impl Direct {
                 .spawn(move || present_thread(chain, slots, shared))
                 .ok()
         };
+        if thread.is_none() {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
         tracing::info!(width = size.0, height = size.1, format = format.0, "frame generation (direct): slots made");
         Ok(Direct {
             slots,
             lists: Vec::new(),
+            written: [0; SLOTS],
             next: 0,
             size,
             format,
@@ -360,6 +408,10 @@ pub(super) type Overlay<'a> = (&'a ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_F
 
 const COMPOSE_BASE: usize = 64;
 
+/// Set once frame generation presented by us gave up for the run (a wait on
+/// the card failed): frames are presented as before.
+pub(super) static DIRECT_OFF: AtomicBool = AtomicBool::new(false);
+
 impl Host {
     /// Presents the title's `texture` (in `state`, left in it) through
     /// [`Direct`]: into a slot, the frame before made, handed to the
@@ -375,7 +427,7 @@ impl Host {
         size: (u32, u32),
         format: DXGI_FORMAT,
     ) -> bool {
-        if overlay.is_some() && p.composer.is_none() {
+        if DIRECT_OFF.load(Ordering::Acquire) || (overlay.is_some() && p.composer.is_none()) {
             return false;
         }
         if p.direct.as_ref().is_some_and(|d| !d.fits(size, format)) {
@@ -391,9 +443,39 @@ impl Host {
                 }
             }
         }
+        if p.direct.as_ref().is_some_and(|d| d.shared.broken.load(Ordering::Acquire)) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("frame generation (direct): a wait on the card failed; presented as before from now on"));
+            p.direct = None;
+            DIRECT_OFF.store(true, Ordering::Release);
+            return false;
+        }
         let Some(direct) = p.direct.as_mut() else { return false };
-        let slot = direct.next;
-        direct.next = (direct.next + 1) % SLOTS;
+        // A slot neither the presenting thread holds nor the card may still
+        // read (its last copy out and its last writing list, which also wrote
+        // its composer views, have run).
+        let free = {
+            let pending = direct.shared.job.lock().unwrap_or_else(|e| e.into_inner());
+            // Not held by the presenting thread, and not the slot of a job
+            // handed over and not taken yet (that one is replaced anyway).
+            (0..SLOTS)
+                .map(|i| (direct.next + i) % SLOTS)
+                .find(|&i| {
+                    !direct.shared.held[i].load(Ordering::Acquire)
+                        && pending.as_ref().is_none_or(|j| j.slot != i)
+                })
+        };
+        let Some(slot) = free else {
+            // All held: show this frame without a made one, as before.
+            return false;
+        };
+        direct.next = (slot + 1) % SLOTS;
+        for number in [direct.shared.read[slot].load(Ordering::Acquire), direct.written[slot]] {
+            if !crate::host::wait_submission_ok(number) {
+                direct.shared.broken.store(true, Ordering::Release);
+                return false;
+            }
+        }
         // A list whose last run has finished, or a new one.
         // SAFETY: the host's fence.
         let done = unsafe { self.fence.GetCompletedValue() };
@@ -412,6 +494,7 @@ impl Host {
         let (real, made, made_ui) = (&textures.real, &textures.made, &textures.made_ui);
         let frame = crate::framegen::direct::take_frame();
         let made_one;
+        let mut made_ui_ok = true;
         const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
         );
@@ -471,6 +554,9 @@ impl Host {
                         )]);
                         if laid.is_ok() {
                             p.panel.draw(self, copy, made_ui, size, format);
+                        } else {
+                            // The made frame without its interface is not shown.
+                            made_ui_ok = false;
                         }
                     }
                     p.panel.draw(self, copy, real, size, format);
@@ -520,6 +606,7 @@ impl Host {
         copy.close();
         let number = self.execute_own(copy);
         direct.lists[index].1 = number;
+        direct.written[slot] = number;
         if made_one {
             crate::framegen::direct::generated(frame, number);
         }
@@ -539,7 +626,7 @@ impl Host {
         *direct.shared.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(Job {
             slot,
             number,
-            made: made_one,
+            made: made_one && made_ui_ok,
             ui: overlay.is_some(),
             handed: now,
         });
