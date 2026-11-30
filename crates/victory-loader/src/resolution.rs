@@ -294,6 +294,42 @@ pub(crate) const FFX_SCALE: Site = Site {
     ],
 };
 
+// From zocram4cc/victory-linux-perf 932517f9d and 2cc75b467 (Claude Opus 5.5, CGBJ-066): two places where the
+// title ends itself on purpose with a store to address 0 when a wait or a heartbeat is past its limit; under
+// Wine a slow frame or a stall in the menus passes those limits.
+
+/// +0x23cf620, the handler +0x23cf6f7 installs around the wait that follows
+/// it: it decodes and logs the title's error tag ("Unsignaled
+/// CrossQueueBarrier" in the crash log), then faults on purpose with a store
+/// to address 0. With the store gone the handler logs and returns, and the
+/// wait goes on (`VICTORY_TITLE_WATCHDOG=1`: the title's store kept).
+pub(crate) const WATCHDOG: Site = Site {
+    at: 0x23cf683,
+    what: "the title's hang handler's store to address 0",
+    bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d], // mov dword [0], 4D8BD421h
+};
+
+/// The title's heartbeat watchdog, a thread of its own: it walks 64 tables
+/// of heartbeats (+0x6844a20, 0x48 bytes each), and when one is older than
+/// its limit it faults on purpose with a store to address 0 at +0x2215c35.
+/// With the store gone the watchdog's loop goes on
+/// (`VICTORY_TITLE_WATCHDOG=1`: the title's store kept).
+pub(crate) const HEARTBEAT: Site = Site {
+    at: 0x2215c35,
+    what: "the title's heartbeat watchdog's store to address 0",
+    bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // mov dword [0], 0
+};
+
+/// What goes at [`WATCHDOG`] and [`HEARTBEAT`]: eleven bytes of no-op (a
+/// 9-byte and a 2-byte `nop`).
+pub(crate) const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
+
+/// Whether the title keeps its stores to address 0
+/// (`VICTORY_TITLE_WATCHDOG=1`; by default they are taken out).
+pub(crate) fn title_watchdog_kept() -> bool {
+    std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1")
+}
+
 /// The upscaler picker, +0x7e93f0, to its first `ret`.
 pub(crate) const PICKER: Site = Site {
     at: 0x7e93f0,
@@ -453,6 +489,10 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    }
+    if !title_watchdog_kept() {
+        asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
+        asked.push((&HEARTBEAT, WATCHDOG_CODE.to_vec(), "goes on".to_owned()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
