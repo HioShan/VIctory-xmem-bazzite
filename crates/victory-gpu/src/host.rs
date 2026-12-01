@@ -714,17 +714,24 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 /// Waits until the host's submission `number` has run on the card (0: none
-/// to wait for); at most two seconds. For frame generation presented by us,
+/// to wait for); at most a minute. For frame generation presented by us,
 /// which must not record over work of the library's still to run
 /// ([`crate::framegen::direct::gate`]). (Claude Opus 5.5, CGBJ-067.)
-/// As [`wait_submission`], `false` if the wait failed or timed out or the
-/// device is gone (its fence reads `u64::MAX`).
+/// As [`wait_submission`], `false` if the device is gone (its fence reads
+/// `u64::MAX`), the wait could not be set up, or the card has not got there
+/// in a minute.
+///
+/// Claude Opus 5.5, CGBJ-075: the limit was two seconds, which a cutscene's
+/// frame passed on 01.12 and frame generation went off for the run. The
+/// fence is looked at again every two seconds. An event whose registration
+/// may still fire is left open (one handle) instead of closed under it.
 pub(crate) fn wait_submission_ok(number: u64) -> bool {
     let Some(host) = host() else { return false };
     if number == 0 {
         return true;
     }
-    // SAFETY: the host's fence; an event of our own, closed after.
+    // SAFETY: the host's fence; an event of our own, closed after once its
+    // registration has fired.
     unsafe {
         let done = host.fence.GetCompletedValue();
         if done == u64::MAX {
@@ -734,11 +741,21 @@ pub(crate) fn wait_submission_ok(number: u64) -> bool {
             return true;
         }
         let Ok(event) = CreateEventW(None, false, false, None) else { return false };
-        let waited = host.fence.SetEventOnCompletion(number, event).is_ok()
-            && WaitForSingleObject(event, 2000) == windows::Win32::Foundation::WAIT_OBJECT_0;
-        let _ = windows::Win32::Foundation::CloseHandle(event);
-        let done = host.fence.GetCompletedValue();
-        waited && done != u64::MAX && done >= number
+        if host.fence.SetEventOnCompletion(number, event).is_err() {
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            return false;
+        }
+        for _ in 0..30 {
+            if WaitForSingleObject(event, 2000) == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                let done = host.fence.GetCompletedValue();
+                return done != u64::MAX && done >= number;
+            }
+            if host.fence.GetCompletedValue() == u64::MAX {
+                break;
+            }
+        }
+        false
     }
 }
 

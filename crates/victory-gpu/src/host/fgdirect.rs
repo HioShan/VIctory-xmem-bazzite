@@ -141,26 +141,38 @@ fn texture(
 }
 
 /// Waits until the host's fence reaches `number` (0: nothing to wait for);
-/// `false` if it did not within two seconds or the fence failed (the device
-/// is likely gone: `u64::MAX` is what a removed device's fence reads).
+/// `false` once the fence fails (the device is gone: `u64::MAX` is what a
+/// removed device's fence reads) or after a minute.
+///
+/// Claude Opus 5.5, CGBJ-075. A frame may take seconds on the card and that
+/// is no failure: in a cutscene cutting between two places the title's frames
+/// took over two seconds (01.12, an hour in), the old two-second limit took
+/// it for a lost device and frame generation stayed off for the rest of the
+/// run. The fence is looked at again every two seconds; the event (auto-reset)
+/// may be signalled by an earlier wait's registration, which only makes the
+/// loop look again.
 fn wait_card(host: &Host, number: u64, event: HANDLE) -> bool {
     if number == 0 {
         return true;
     }
     // SAFETY: the host's fence and our event.
     unsafe {
-        let done = host.fence.GetCompletedValue();
-        if done == u64::MAX {
-            return false;
-        }
-        if done >= number {
-            return true;
-        }
-        if host.fence.SetEventOnCompletion(number, event).is_err() {
-            return false;
-        }
-        if WaitForSingleObject(event, 2000) != windows::Win32::Foundation::WAIT_OBJECT_0 {
-            return false;
+        let mut registered = false;
+        for _ in 0..30 {
+            let done = host.fence.GetCompletedValue();
+            if done == u64::MAX {
+                return false;
+            }
+            if done >= number {
+                return true;
+            }
+            if !registered {
+                if host.fence.SetEventOnCompletion(number, event).is_err() {
+                    return false;
+                }
+                registered = true;
+            }
+            let _ = WaitForSingleObject(event, 2000);
         }
         let done = host.fence.GetCompletedValue();
         done != u64::MAX && done >= number
