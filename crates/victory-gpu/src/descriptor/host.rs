@@ -350,15 +350,18 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// Whether the flicker fixes are on (`VICTORY_ANTI_FLICKER`, default on; `0`
-/// restores the old behaviour): every shader-visible heap flips its uploaded
-/// slots, a flip is not dropped because our own unmaking cleared the slot
-/// meanwhile, and an integer view or a render target is never kept shown for
-/// a view of the other kind. Ported from Slaktarn700/SlaktarnVI dd0bd32
-/// (GPL-3.0), tuned there for the RX 9070 XT (CGBJ-082).
+/// Whether the flicker fixes are on (`VICTORY_ANTI_FLICKER=1`; off by
+/// default): every shader-visible heap flips its uploaded slots, a flip is not
+/// dropped because our own unmaking cleared the slot meanwhile, and an integer
+/// view or a render target is never kept shown for a view of the other kind.
+/// Ported from Slaktarn700/SlaktarnVI dd0bd32 (GPL-3.0), tuned there for the
+/// RX 9070 XT (CGBJ-082). In play on an RX 9070 XT without ray tracing
+/// (01.12.2026) the bushes in one place stopped flickering with them, but
+/// elsewhere the shadows of everything (bushes, palms, all of it) flickered;
+/// with them off they did not (CGBJ-085).
 fn anti_flicker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ANTI_FLICKER").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ANTI_FLICKER").is_some_and(|v| v == "1"))
 }
 
 /// The alpha of [`neutral`] (`VICTORY_NEUTRAL_ALPHA`, 0-255, default 128,
