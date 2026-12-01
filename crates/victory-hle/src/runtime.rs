@@ -340,3 +340,57 @@ mod tests {
         assert_eq!(t.storage_bytes, 1024 << 20);
     }
 }
+
+/// Loads the DLLs of the mods folder into this process, just before the title
+/// starts (Claude Opus 5.5, CGBJ-078). `VICTORY_MODS=1`: `%LOCALAPPDATA%\victory\mods`,
+/// the folder VIctory-NVIDIA loads them from; another value: that folder;
+/// unset or `0`: nothing. The folder stays on the DLL search path for what a
+/// mod depends on. Script hooks such as 0x000NULL/vicehook (MIT) find the
+/// title's image (`victory-image-*`) and its natives themselves; they need no
+/// more of us than being loaded.
+#[cfg(windows)]
+pub fn load_mods() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        AddDllDirectory, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+    };
+    let Some(set) = std::env::var_os("VICTORY_MODS").filter(|v| !v.is_empty() && v != "0") else {
+        return;
+    };
+    let dir = if set == "1" {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            tracing::warn!("mods: VICTORY_MODS=1 but no LOCALAPPDATA");
+            return;
+        };
+        PathBuf::from(local).join("victory").join("mods")
+    } else {
+        PathBuf::from(set)
+    };
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        tracing::info!(dir = %dir.display(), "mods: no such folder; nothing loaded");
+        return;
+    };
+    let mut dlls: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
+        .collect();
+    dlls.sort();
+    // SAFETY: a NUL-terminated path of a folder that exists.
+    unsafe { AddDllDirectory(wide(&dir).as_ptr()) };
+    for dll in dlls {
+        // SAFETY: a NUL-terminated path; the module stays loaded for the run.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide(&dll).as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        };
+        if module.is_null() {
+            tracing::warn!(dll = %dll.display(), error = std::io::Error::last_os_error().to_string(), "mods: not loaded");
+        } else {
+            tracing::info!(dll = %dll.display(), "mods: loaded");
+        }
+    }
+}

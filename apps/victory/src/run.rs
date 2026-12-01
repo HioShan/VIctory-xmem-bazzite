@@ -309,6 +309,10 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Mods (VICTORY_MODS; off without it): a script hook finds the title's
+    // image, mapped and bound by now, before any of its code runs.
+    #[cfg(windows)]
+    victory_hle::runtime::load_mods();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
