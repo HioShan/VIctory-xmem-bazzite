@@ -467,7 +467,12 @@ pub fn eager(at: usize, len: usize, set: bool) {
 /// `HIDDEN` here always; kept for the inline node test here, where the
 /// residency's seen pages rely on it. Claude Opus 5.5, CGBJ-078).
 fn hidden() -> u32 {
-    if victory_shader::emit::host_bvh() { 0 } else { HIDDEN }
+    static RT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Only while ray tracing runs (VICTORY_BVH_BUILDER=1): with it off the
+    // node test never reads, and play keeps the residency it was measured
+    // with (01.12: the node test is on with xmem's vkd3d, RT or not).
+    let rt = *RT.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"));
+    if rt && victory_shader::emit::host_bvh() { 0 } else { HIDDEN }
 }
 
 pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
