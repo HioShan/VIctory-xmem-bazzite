@@ -3673,14 +3673,16 @@ impl State {
                 && heap
                     .handle(index)
                     .is_some_and(|handle| !host.texture_slot_made_from(index, handle));
-            let view = phase(&mut measure, 3, || {
-                heap.handle(index).and_then(|handle| {
-                    if shows_other || late {
-                        crate::descriptor::view(handle)
-                    } else {
-                        host.mirror(index, handle, true)
-                    }
-                })
+            let (view, uploaded) = phase(&mut measure, 3, || {
+                let Some(handle) = heap.handle(index) else {
+                    return (None, None);
+                };
+                if shows_other || late {
+                    crate::descriptor::host::texture_upload_view(handle)
+                        .map_or((None, None), |(view, key)| (Some(view), Some((handle, key))))
+                } else {
+                    (host.mirror(index, handle, true), None)
+                }
             });
             let at_once = || {
                 if late && let Some(handle) = heap.handle(index) {
@@ -3736,8 +3738,8 @@ impl State {
                     && texture.is_some_and(crate::pool::fresh)
                     && !crate::texture::ahead::there(resource)
                 {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle);
+                    if let Some((handle, key)) = uploaded {
+                        host.texture_slot_show_after(list, index, handle, key);
                     }
                 } else {
                     at_once();
@@ -3806,8 +3808,8 @@ impl State {
             if let Some(ahead) = &ahead {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
-                if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
+                if let Some((handle, key)) = uploaded {
+                    host.texture_slot_show_ahead(job, index, handle, key);
                 }
                 if changed.is_some() {
                     crate::texture::action_memory::add(4, 1);
@@ -3844,13 +3846,13 @@ impl State {
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            if shows_other && let Some((handle, key)) = uploaded {
                 phase(&mut measure, 7, || {
-                    host.texture_slot_flip(list, index, handle)
+                    host.texture_slot_flip(list, index, handle, key)
                 });
             }
-            if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+            if late && let Some((handle, key)) = uploaded {
+                host.texture_slot_show_after(list, index, handle, key);
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
