@@ -350,7 +350,31 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
+/// Whether the flicker fixes are on (`VICTORY_ANTI_FLICKER`, default on; `0`
+/// restores the old behaviour): every shader-visible heap flips its uploaded
+/// slots, a flip is not dropped because our own unmaking cleared the slot
+/// meanwhile, and an integer view or a render target is never kept shown for
+/// a view of the other kind. Ported from Slaktarn700/SlaktarnVI dd0bd32
+/// (GPL-3.0), tuned there for the RX 9070 XT (CGBJ-082).
+fn anti_flicker() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ANTI_FLICKER").is_none_or(|v| v != "0"))
+}
+
+/// The alpha of [`neutral`] (`VICTORY_NEUTRAL_ALPHA`, 0-255, default 0). The
+/// old 0x80 sat on the usual alpha-test threshold, so alpha-tested foliage
+/// waiting for its texture flipped in and out from frame to frame; 0 hides
+/// what waits (YuKongA/VIctory-xmem 8cd5555), 255 draws it as a gray card
+/// (SlaktarnVI dd0bd32). Opaque materials get the same gray either way.
+fn neutral_alpha() -> u8 {
+    static ALPHA: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ALPHA.get_or_init(|| {
+        std::env::var("VICTORY_NEUTRAL_ALPHA").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
+
+/// A 1x1 gray texture, in the place of one that is not there yet; its alpha
+/// is [`neutral_alpha`].
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
     TEXTURE
@@ -361,7 +385,10 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                let texel = [0x80, 0x80, 0x80, neutral_alpha()];
+                for at in (0..256).step_by(4) {
+                    std::ptr::copy_nonoverlapping(texel.as_ptr(), data.add(at), 4);
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -508,6 +535,12 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
 pub(crate) fn flip_now() {
+    if anti_flicker() {
+        super::for_each_view_heap(|heap| {
+            heap.texture_slots_flip();
+        });
+        return;
+    }
     let _ = super::with_view_heap(HostHeap::texture_slots_flip);
 }
 
@@ -2634,7 +2667,11 @@ impl HostHeap {
             // Written again since, or made null: that write is in the queue.
             // (A slot shown late is null until now.)
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
-            let there = shown != 0 || f.late.is_some();
+            // With `VICTORY_ANTI_FLICKER`: our own unmaking (`unmake_stale`,
+            // `mirror`) may have cleared the slot meanwhile; dropping the flip
+            // for that would leave it on the stand-in. The title's own rewrite
+            // still drops it (`record_key` below).
+            let there = shown != 0 || f.late.is_some() || anti_flicker();
             let (true, true, Some(view)) =
                 (f.key != 0 && record_key(f.handle) == f.key, there, view)
             else {
@@ -4992,10 +5029,41 @@ impl Kin {
     }
 }
 
+/// Whether DXGI format `fmt` is an integer (UINT/SINT) one.
+fn is_integer_format(fmt: u32) -> bool {
+    matches!(
+        fmt,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52 | 57 | 59 | 62 | 64 | 120
+    )
+}
+
+/// The DXGI format a texture view reads in, 0 if unknown.
+fn view_dxgi_format(view: &View) -> u32 {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            if desc[0] != 0 { desc[0] } else { resource[8] }
+        }
+        View::Shader(_, Some(desc)) if desc[0] != 0 => desc[0],
+        View::Shader(r, _) => crate::resource::view_format(*r as crate::object::This).unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
 fn kin(old: &View, new: &View) -> Kin {
     if same_placed_texture(old, new) {
         return Kin::Same;
+    }
+    if anti_flicker() {
+        // An integer view is never kept for a float one, or the reverse
+        // (undefined in D3D12), nor a render target across a switch to or
+        // from a placed texture.
+        if is_integer_format(view_dxgi_format(old)) != is_integer_format(view_dxgi_format(new)) {
+            return Kin::None;
+        }
+        if matches!((old, new), (View::Shader(..), View::Placed(..)) | (View::Placed(..), View::Shader(..))) {
+            return Kin::None;
+        }
     }
     if let (View::Placed(false, a, from), View::Placed(false, b, to)) = (old, new) {
         if a[0] == 1 || b[0] == 1 || from[1] != to[1] {

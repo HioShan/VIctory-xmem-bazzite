@@ -408,6 +408,24 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Runs `f` on the host heap of every shader-visible view heap (nothing is
+/// waited for). From Slaktarn700/SlaktarnVI dd0bd32 (`VICTORY_ANTI_FLICKER`).
+#[cfg(windows)]
+pub(crate) fn for_each_view_heap(mut f: impl FnMut(&host::HostHeap)) {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return;
+    };
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `heaps` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            f(host);
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
