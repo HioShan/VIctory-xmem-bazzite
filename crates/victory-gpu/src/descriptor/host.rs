@@ -361,15 +361,17 @@ fn anti_flicker() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ANTI_FLICKER").is_none_or(|v| v != "0"))
 }
 
-/// The alpha of [`neutral`] (`VICTORY_NEUTRAL_ALPHA`, 0-255, default 0). The
-/// old 0x80 sat on the usual alpha-test threshold, so alpha-tested foliage
-/// waiting for its texture flipped in and out from frame to frame; 0 hides
-/// what waits (YuKongA/VIctory-xmem 8cd5555), 255 draws it as a gray card
-/// (SlaktarnVI dd0bd32). Opaque materials get the same gray either way.
+/// The alpha of [`neutral`] (`VICTORY_NEUTRAL_ALPHA`, 0-255, default 128,
+/// the old 0x80). 0 hides what waits (YuKongA/VIctory-xmem 8cd5555), 255
+/// draws it as a gray card (SlaktarnVI dd0bd32). In play on an RX 9070 XT
+/// without ray tracing (01.12.2026) 0 made the shadows of bushes flicker
+/// hard: foliage waiting for its texture left the shadow map and came back;
+/// with 128 and `VICTORY_ANTI_FLICKER` they did not flicker. Opaque
+/// materials get the same gray either way.
 fn neutral_alpha() -> u8 {
     static ALPHA: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ALPHA.get_or_init(|| {
-        std::env::var("VICTORY_NEUTRAL_ALPHA").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+        std::env::var("VICTORY_NEUTRAL_ALPHA").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0x80)
     })
 }
 
