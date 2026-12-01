@@ -460,6 +460,16 @@ pub fn eager(at: usize, len: usize, set: bool) {
     }
 }
 
+/// `HIDDEN` for a page the card has not been shown yet, unless the card runs
+/// the ray-tracing node test itself: its node reads bypass the slots that
+/// show a hidden page and read the zero page instead, so the geometry came
+/// out black (lobomfz/VIctory-xmem PR #38, HeroOfOlympus, which drops
+/// `HIDDEN` here always; kept for the inline node test here, where the
+/// residency's seen pages rely on it. Claude Opus 5.5, CGBJ-078).
+fn hidden() -> u32 {
+    if victory_shader::emit::host_bvh() { 0 } else { HIDDEN }
+}
+
 pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
     if !aligned(at, len) || offset as usize & (K64 - 1) != 0 || id as usize >= POOLS {
         return None;
@@ -493,7 +503,7 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             .take_while(|&i| kind(i) == (touched, seen))
             .count();
         let (base, from) = (at + k * K64, offset + (k * K64) as u64);
-        let protection = if touched { READ_WRITE } else { 0 } | if seen { 0 } else { HIDDEN };
+        let protection = if touched { READ_WRITE } else { 0 } | if seen { 0 } else { hidden() };
         let shown = super::map(id, from, n * K64, base, protection);
         if shown {
             count(if seen { SEEN_AT_ONCE } else { NOT_SEEN }, n as u64);
@@ -637,7 +647,7 @@ fn make(entry: u64, base: usize) -> bool {
     if !reserve(base) {
         return false;
     }
-    let protection = READ_WRITE | if entry & SEEN == 0 { HIDDEN } else { 0 };
+    let protection = READ_WRITE | if entry & SEEN == 0 { hidden() } else { 0 };
     if !um.show_as(memory, (entry >> INDEX) * K64 as u64, K64, base, protection) {
         unsafe {
             mem::VirtualFree(
