@@ -313,6 +313,10 @@ pub fn run(
     // image, mapped and bound by now, before any of its code runs.
     #[cfg(windows)]
     victory_hle::runtime::load_mods();
+    // VICTORY_RANGE_GUARD=1 (off without it): watches the title's range
+    // allocator ring for the damage behind the long-session hang (#57).
+    #[cfg(windows)]
+    victory_hle::range_guard::start(image.base(), image.info().size_of_image as usize);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
