@@ -499,7 +499,7 @@ fn tick(ticks: u64) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves();
+    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
@@ -699,6 +699,17 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
         }
     }
     any_seen
+}
+
+/// `VICTORY_PAGES_SEEN=0`: pages the card was shown and the CPU never touched
+/// stay where they are (#40 moves them up after the warm ones). After
+/// PedroRBC/RDNA2-proton-cherrypick `322722a`, where they are off by default:
+/// on an RX 6700 XT about a third of them came back down when the CPU
+/// touched them, 21.2 -> 18.0 fps. On here (upstream's way) until measured on
+/// this card (Claude Opus 5.5, CGBJ-078).
+fn seen_moves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_none_or(|v| v != "0"))
 }
 
 fn moves() -> bool {
