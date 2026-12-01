@@ -40,6 +40,12 @@ Everything new is off by default unless the switch column says "on".
 | Pool: tightest free range; the page mover no longer holds the title back; page-pool pages in the driver's tally | (see the PR) | upstream PR [#44](https://github.com/lobomfz/VIctory-xmem/pull/44), k-qno1 |
 | Mesa: `image_heap_*` / `bindless_image_*` in `nir_lower_memory_model` (faces) | — | upstream PR [#43](https://github.com/lobomfz/VIctory-xmem/pull/43) `5c2d1e9`, Austin |
 | Pixel quad reads guarded from lanes that did not run the block (glass `b37565055f2f7d3b`); in the shader cache key only when set | `VICTORY_QUAD_GUARD=1` | upstream PR [#28](https://github.com/lobomfz/VIctory-xmem/pull/28), ramc1312 |
+| **BC7 textures read as BCPack.dll reads them**: every entry of the BC7 dictionary has 32 index words; entries 1-254 were read as 31 after a skipped word, so their indices and every block predicted from them landed one pixel early (2,101,646 of the title's 2,866,176 BC7 blocks, checked against BCPack.dll). In play the picture is visibly sharper and more exact | on; `VICTORY_BC7_DICTIONARY=0` for the old reading | upstream PR [#67](https://github.com/lobomfz/VIctory-xmem/pull/67), psychonaut0 (after BrayanOfficiel, trustno1-coder, ubiquitarianism); authorship kept |
+| A GPU copy into a title texture also reaches the views placed over it before | `VICTORY_PLACED_COPIED=1` | upstream PR [#67](https://github.com/lobomfz/VIctory-xmem/pull/67), psychonaut0 |
+| Pipeline cache writes no longer wait on the disk during play (first-use pipelines written by a thread of their own, lists saved less often and only when changed) | on | upstream PR [#87](https://github.com/lobomfz/VIctory-xmem/pull/87), luniiya; authorship kept |
+| Small placed textures next to each other no longer invalidate each other; a deferred texture flip is pinned to the upload it was made for | on | YuKongA/VIctory-xmem `be5607f` (after LloydNicholson `0a46d83`), `2f60e67` (after trustno1-coder/VIctory-NVIDIA `3d65cbe`); authorship kept |
+| **Flicker fixes**: every shader-visible heap flips its uploaded slots; a flip is not dropped when our own unmaking cleared the slot meanwhile; an integer view is never kept shown for a float one (or the reverse), nor a render target across a switch to or from a placed texture. With them (and the stand-in's alpha left at 128) the shadows of bushes did not flicker in play, ray tracing off | on; `VICTORY_ANTI_FLICKER=0` for the old way | Slaktarn700/SlaktarnVI `dd0bd32` (ported) |
+| The alpha of the gray stand-in shown while a texture uploads | `VICTORY_NEUTRAL_ALPHA` (default 128; 0 hides what waits, as YuKongA `8cd5555` does, but here it made the shadows of bushes flicker hard: waiting foliage left the shadow map; 255 is SlaktarnVI's gray card) | ours |
 | Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
 
 ## Measured
@@ -73,6 +79,9 @@ Since 1 December without `VICTORY_POOL_MOVE` and with `VICTORY_PAGES=0`: with bo
 and hedges jumped from frame to frame (ray tracing off); with both off they stay, frame generation on or off. Which of
 the two causes it is not known yet. Ray tracing (`VICTORY_BVH_BUILDER=1`) is off for now (see below).
 
+The BC7 fix, the pipeline-cache writes and the flicker fixes above are on by default and need no setting (1 December,
+evening: sharper picture, and the shadows of bushes stay put with the stand-in's alpha at 128).
+
 vkd3d-proton must carry upstream's `patches/vkd3d.patch` and `patches/vkd3d.dxil-spirv.patch` (`./setup.sh` builds
 it so): without the second, dxil-spirv refuses the RADV BVH64 opcode, the node-test probe fails with `E_INVALIDARG`
 and ray tracing runs its node test as inline code (we had carried an unpatched vkd3d by mistake).
@@ -90,14 +99,17 @@ from the SDK's `signedbin`), not included here.
 - **Near-shore sand** is drawn since the `VICTORY_MESH_ONE_DIM` change; at night it still looks darker than one might
   expect, most likely lighting with ray tracing off.
 - **Textures** go black or flicker for a moment while the world streams in, most in the city and right after entering a
-  shop; standing still they settle. PR #31/#44 help partly.
+  shop; standing still they settle. PR #31/#44 help partly; on RX 9070 XT cards see also upstream issue
+  [#69](https://github.com/lobomfz/VIctory-xmem/issues/69) (a GPU write path into textures the host copy does not see).
 - **Nights** are very dark at times: with ray tracing off, xmem's stand-in for the indirect light (`VICTORY_AMBIENT`,
   0.8 of what the visible surfaces send out) has little to work from when everything on screen is dark.
 - **A hang, then a stop, after an hour or more** (1 December, a car chase mission, 85 minutes in): one title thread
   walked a linked list of 20-byte nodes with 16-bit links (`+0xad522d`) that had a loop, frames stopped, and after
   20 s the title's own watchdog stopped the game (`int3` at `+0x2215c40`). Upstream issue
   [#57](https://github.com/lobomfz/VIctory-xmem/issues/57) shows the same watchdog on an RX 6800 XT after 10-24
-  minutes. What corrupts the list is not known.
+  minutes; others have since seen it on RDNA 3 and RDNA 4, ray tracing on and off, and one report has it far more
+  often in `diagnostics` builds (ours is a release build). `VICTORY_PAGES=0` did not prevent it here. What corrupts the
+  list is not known.
 - **Ray tracing** with the hardware node test: the shadows of palm trees appeared and vanished from frame to frame.
   The #43 barrier above is the first candidate; not tried in play yet. Off for now.
 - **Series S** with xmem: the world stays black on this PC (only the interface shows).
@@ -106,6 +118,6 @@ from the SDK's `signedbin`), not included here.
 ## Credits
 
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors; [xmem](https://github.com/lobomfz/VIctory-xmem)
-by lobomfz and its contributors; zeex64 (ReVIctory), PedroRBC, Unverifiedd, HeroOfOlympus, SlaktarnVI, oakboat (gta6master), zocram4cc, v.victory, claude-enjoyer-6205,
+by lobomfz and its contributors; zeex64 (ReVIctory), PedroRBC, Unverifiedd, HeroOfOlympus, SlaktarnVI, psychonaut0, BrayanOfficiel, luniiya, YuKongA, LloydNicholson, trustno1-coder, oakboat (gta6master), zocram4cc, v.victory, claude-enjoyer-6205,
 MrSkelee, edsuuu, Jenslee Dsouza, k-qno1, Austin, ramc1312. Code in this branch was written with Claude (Anthropic) and
 reviewed with Codex (OpenAI).
