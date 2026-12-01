@@ -28,6 +28,15 @@ Everything new is off by default unless the switch column says "on".
 | What a GPU copy wrote into a texture is kept from an upload of title memory asked for by a list recorded before it but submitted after it, per level: no more garbage ("confetti") on baked decorations (faces, necks, shirts, prints) | on; `VICTORY_KEEP_GPU_WRITTEN=0` for the old way | upstream PR [#47](https://github.com/lobomfz/VIctory-xmem/pull/47), Unverifiedd; authorship kept |
 | Small textures written only through unordered access (the terrain's virtual-texture page table among them) get their host copy when a view of them is written into a view heap, not on a first use that may never come | on, up to 1024 KiB; `VICTORY_UNORDERED_NOW_KB=0` for the old way | SlaktarnVI `1afad58b7` |
 | Textures in use moved out of texture-pool blocks being emptied | `VICTORY_POOL_MOVE=1` | upstream PR [#31](https://github.com/lobomfz/VIctory-xmem/pull/31), Jenslee Dsouza |
+| A frame that takes seconds on the card (a cutscene cutting between two places) is no longer taken for a lost device by our frame generation: the waits look at the fence every two seconds for up to a minute, and an event whose registration may still fire is not closed (frame generation had stayed off for the rest of the run) | on | ours |
+| Mods: the DLLs of a folder are loaded before the title starts, as VIctory-NVIDIA does (for script hooks and trainers; see [bazzite-trainer](bazzite-trainer/README.md)) | `VICTORY_MODS=1` (`%LOCALAPPDATA%\victory\mods`) or a folder | ours |
+| Pages the card was shown and the CPU never touched can be left where they are (#40 moves them up) | `VICTORY_PAGES_SEEN=0` | after PedroRBC/RDNA2-proton-cherrypick `322722a` |
+| A slot whose texture is let go while still shown reads the neutral gray texture instead of a null view (black, or green in two-channel and YCoCg formats) | `VICTORY_UNMAKE_NEUTRAL=1` | idea from upstream issue [#37](https://github.com/lobomfz/VIctory-xmem/issues/37) |
+| The card memory the host keeps for itself (12 GiB by default, which leaves the title about 4 GB of a 16 GB card) | `VICTORY_CARD_KEPT_MB` | ours |
+| DirectStorage workers (at most 8 by default; zlib and BCPack are unpacked on the CPU) | `VICTORY_DSTORAGE_WORKERS` | ours |
+| The F3 panel names the title's upscale served by the PC's FSR (`VICTORY_FFX_HOST`) with its real render size | — | ours |
+| Hardware BVH64 node test: canonical 64-bit node address and a zero-based full-range descriptor (lazy pages are not hidden from it, here only while ray tracing runs); translator version 11 | with ray tracing | upstream PR [#38](https://github.com/lobomfz/VIctory-xmem/pull/38), HeroOfOlympus (ported) |
+| `memory_ready` and a UAV barrier before hardware BVH64 reads | with ray tracing | upstream PR [#43](https://github.com/lobomfz/VIctory-xmem/pull/43) `8b6e7df`, Austin; authorship kept |
 | Pool: tightest free range; the page mover no longer holds the title back; page-pool pages in the driver's tally | (see the PR) | upstream PR [#44](https://github.com/lobomfz/VIctory-xmem/pull/44), k-qno1 |
 | Mesa: `image_heap_*` / `bindless_image_*` in `nir_lower_memory_model` (faces) | — | upstream PR [#43](https://github.com/lobomfz/VIctory-xmem/pull/43) `5c2d1e9`, Austin |
 | Pixel quad reads guarded from lanes that did not run the block (glass `b37565055f2f7d3b`); in the shader cache key only when set | `VICTORY_QUAD_GUARD=1` | upstream PR [#28](https://github.com/lobomfz/VIctory-xmem/pull/28), ramc1312 |
@@ -56,9 +65,17 @@ Long play sessions, with frames a second over time, memory and what was seen:
 
 ```sh
 ./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_LEGACY_UI=1 VICTORY_UPSCALER=7 VICTORY_FFX_SCALE=0.75 \
-  VICTORY_FFX_HOST=1 VICTORY_POOL_MOVE=1 VICTORY_FULLSCREEN=1
-# frame generation on top:  VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1
+  VICTORY_FFX_HOST=1 VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1 VICTORY_PAGES=0 VICTORY_FULLSCREEN=1 \
+  VICTORY_BVH_BUILDER=0 VICTORY_MODS=1
 ```
+
+Since 1 December without `VICTORY_POOL_MOVE` and with `VICTORY_PAGES=0`: with both moves on, the shadows on bushes
+and hedges jumped from frame to frame (ray tracing off); with both off they stay, frame generation on or off. Which of
+the two causes it is not known yet. Ray tracing (`VICTORY_BVH_BUILDER=1`) is off for now (see below).
+
+vkd3d-proton must carry upstream's `patches/vkd3d.patch` and `patches/vkd3d.dxil-spirv.patch` (`./setup.sh` builds
+it so): without the second, dxil-spirv refuses the RADV BVH64 opcode, the node-test probe fails with `E_INVALIDARG`
+and ray tracing runs its node test as inline code (we had carried an unpatched vkd3d by mistake).
 
 `VICTORY_FFX_HOST` and frame generation need `VICTORY_FIDELITYFX_DIR` pointing at AMD's signed FidelityFX SDK 2.4.0
 DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`,
@@ -76,12 +93,19 @@ from the SDK's `signedbin`), not included here.
   shop; standing still they settle. PR #31/#44 help partly.
 - **Nights** are very dark at times: with ray tracing off, xmem's stand-in for the indirect light (`VICTORY_AMBIENT`,
   0.8 of what the visible surfaces send out) has little to work from when everything on screen is dark.
+- **A hang, then a stop, after an hour or more** (1 December, a car chase mission, 85 minutes in): one title thread
+  walked a linked list of 20-byte nodes with 16-bit links (`+0xad522d`) that had a loop, frames stopped, and after
+  20 s the title's own watchdog stopped the game (`int3` at `+0x2215c40`). Upstream issue
+  [#57](https://github.com/lobomfz/VIctory-xmem/issues/57) shows the same watchdog on an RX 6800 XT after 10-24
+  minutes. What corrupts the list is not known.
+- **Ray tracing** with the hardware node test: the shadows of palm trees appeared and vanished from frame to frame.
+  The #43 barrier above is the first candidate; not tried in play yet. Off for now.
 - **Series S** with xmem: the world stays black on this PC (only the interface shows).
 - In the city the title's own processor work (traffic, crowds) holds frames to ~30 at times.
 
 ## Credits
 
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors; [xmem](https://github.com/lobomfz/VIctory-xmem)
-by lobomfz and its contributors; zeex64 (ReVIctory), PedroRBC, Unverifiedd, SlaktarnVI, zocram4cc, v.victory, claude-enjoyer-6205,
+by lobomfz and its contributors; zeex64 (ReVIctory), PedroRBC, Unverifiedd, HeroOfOlympus, SlaktarnVI, oakboat (gta6master), zocram4cc, v.victory, claude-enjoyer-6205,
 MrSkelee, edsuuu, Jenslee Dsouza, k-qno1, Austin, ramc1312. Code in this branch was written with Claude (Anthropic) and
 reviewed with Codex (OpenAI).

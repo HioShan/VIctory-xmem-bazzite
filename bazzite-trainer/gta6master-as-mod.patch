@@ -1,0 +1,169 @@
+diff --git a/src/app.cpp b/src/app.cpp
+index f476e71..004f8cb 100644
+--- a/src/app.cpp
++++ b/src/app.cpp
+@@ -1,4 +1,5 @@
+ #include "ipc.hpp"
++#include "victory_windows.hpp"
+ #include "game_features.hpp"
+ #include "i18n.hpp"
+ #include "logger.hpp"
+@@ -63,6 +64,27 @@ std::string utf8(const std::wstring& text) {
+ std::atomic<bool> test_visibility_override{};
+ #endif
+ 
++// Claude Opus 5.5 (CGBJ-079): keys for the menu under Wine's Wayland driver. The menu window is a popup owned
++// by the game window; that driver gives it no keyboard focus (the pointer works, keys stay with the game window),
++// and SetForegroundWindow cannot take focus on Wayland. While the menu is shown, the game window's key messages
++// are passed on to it as WM_APP messages (TranslateMessage leaves those alone, so no character comes twice) and
++// handed to Dear ImGui there, on the menu's own thread. The game still gets every key, as before.
++constexpr UINT forwarded_key_base = WM_APP + 0x100;
++std::atomic<HWND> forward_to{};
++WNDPROC game_proc_original{};
++
++bool forwarded_key_message(UINT message) {
++    return message == WM_KEYDOWN || message == WM_KEYUP || message == WM_CHAR || message == WM_SYSKEYDOWN ||
++        message == WM_SYSKEYUP || message == WM_SYSCHAR;
++}
++
++LRESULT CALLBACK game_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
++    const HWND menu = forward_to.load();
++    if (menu && forwarded_key_message(message) && IsWindowVisible(menu))
++        PostMessageW(menu, forwarded_key_base + (message - WM_KEYFIRST), wparam, lparam);
++    return CallWindowProcW(game_proc_original, window, message, wparam, lparam);
++}
++
+ LRESULT CALLBACK menu_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+ #if defined(GTA6MASTER_TESTING)
+     // Let the desktop smoke test toggle visibility without stealing the user's focus.
+@@ -92,16 +114,65 @@ LRESULT CALLBACK menu_proc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
+         ShowWindow(window, SW_HIDE);
+         return 0;
+     }
++    if (message >= forwarded_key_base && message <= forwarded_key_base + (WM_KEYLAST - WM_KEYFIRST)) {
++        if (ImGui::GetCurrentContext()) {
++            ImGui::GetIO().AddFocusEvent(true);
++            ImGui_ImplWin32_WndProcHandler(window, WM_KEYFIRST + (message - forwarded_key_base), wparam, lparam);
++        }
++        return 0;
++    }
+     if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) {
+         return 1;
+     }
+     return DefWindowProcW(window, message, wparam, lparam);
+ }
+ 
++// Claude Opus 5.5 (CGBJ-079): under Wine's Wayland driver the menu window gets no keyboard messages at all (and
++// passing on the game window's did not reach it either). Keys are read the way Insert already is, with
++// GetAsyncKeyState, while the menu is shown (Wine counts it as the foreground window although Wayland gave it no
++// keyboard focus), and handed to Dear ImGui on this
++// thread: navigation keys as key events, letters, digits, space and a few signs as characters (Latin layout).
++struct PolledKey { int vk; ImGuiKey key; char lower; char upper; };
++const PolledKey polled_keys[] = {
++    {VK_BACK, ImGuiKey_Backspace, 0, 0}, {VK_TAB, ImGuiKey_Tab, 0, 0}, {VK_RETURN, ImGuiKey_Enter, 0, 0},
++    {VK_DELETE, ImGuiKey_Delete, 0, 0}, {VK_HOME, ImGuiKey_Home, 0, 0}, {VK_END, ImGuiKey_End, 0, 0},
++    {VK_LEFT, ImGuiKey_LeftArrow, 0, 0}, {VK_RIGHT, ImGuiKey_RightArrow, 0, 0},
++    {VK_UP, ImGuiKey_UpArrow, 0, 0}, {VK_DOWN, ImGuiKey_DownArrow, 0, 0},
++    {VK_SPACE, ImGuiKey_Space, ' ', ' '}, {VK_OEM_MINUS, ImGuiKey_Minus, '-', '_'},
++    {VK_OEM_PERIOD, ImGuiKey_Period, '.', '>'}, {VK_OEM_COMMA, ImGuiKey_Comma, ',', '<'},
++};
++
++void poll_menu_keys(bool prev[256]) {
++    ImGuiIO& io = ImGui::GetIO();
++    const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
++    const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
++    io.AddKeyEvent(ImGuiMod_Shift, shift);
++    io.AddKeyEvent(ImGuiMod_Ctrl, ctrl);
++    const auto edge = [&](int vk, ImGuiKey key, char lower, char upper) {
++        const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
++        if (down == prev[vk]) return;
++        prev[vk] = down;
++        io.AddKeyEvent(key, down);
++        if (down && lower && !ctrl) io.AddInputCharacter(static_cast<unsigned>(shift ? upper : lower));
++    };
++    for (const auto& k : polled_keys) edge(k.vk, k.key, k.lower, k.upper);
++    for (int i = 0; i < 26; ++i)
++        edge('A' + i, static_cast<ImGuiKey>(ImGuiKey_A + i), static_cast<char>('a' + i), static_cast<char>('A' + i));
++    for (int i = 0; i < 10; ++i) {
++        edge('0' + i, static_cast<ImGuiKey>(ImGuiKey_0 + i), static_cast<char>('0' + i), static_cast<char>('0' + i));
++        edge(VK_NUMPAD0 + i, static_cast<ImGuiKey>(ImGuiKey_Keypad0 + i), static_cast<char>('0' + i),
++            static_cast<char>('0' + i));
++    }
++}
++
+ class Menu {
+ public:
+     explicit Menu(HINSTANCE instance) : instance_(instance) {}
+     ~Menu() {
++        forward_to.store(nullptr);
++        if (game_ && game_proc_original && IsWindow(game_) &&
++            GetWindowLongPtrW(game_, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&game_proc))
++            SetWindowLongPtrW(game_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(game_proc_original));
+         trainer_features::set_menu_window(nullptr);
+         if (dx11_ready_) ImGui_ImplDX11_Shutdown();
+         if (win32_ready_) ImGui_ImplWin32_Shutdown();
+@@ -128,6 +199,7 @@ public:
+             i18n::wide(language_, Text::AppTitle),
+             WS_POPUP, 0, 0, width_, height_, game, nullptr, instance_, nullptr);
+         if (!window_) return false;
++        game_ = game;
+ 
+         DXGI_SWAP_CHAIN_DESC desc{};
+         desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+@@ -215,6 +287,13 @@ public:
+             const bool escape_pressed = escape && !previous_escape;
+             previous_insert = insert;
+             previous_escape = escape;
++            if (IsWindowVisible(window_) && ImGui::GetCurrentContext()) {
++                if (!polling_) ImGui::GetIO().AddFocusEvent(true);
++                polling_ = true;
++                poll_menu_keys(polled_);
++            } else {
++                polling_ = false;
++            }
+ 
+             if (IsWindowVisible(window_)) {
+ #if defined(GTA6MASTER_TESTING)
+@@ -687,6 +766,9 @@ private:
+ 
+     HINSTANCE instance_;
+     HWND window_{};
++    HWND game_{};
++    bool polled_[256]{};
++    bool polling_{};
+     int wanted_level_{};
+     int max_wanted_level_{5};
+     std::int64_t cash_amount_{999999};
+@@ -738,6 +820,32 @@ DWORD run_session(HINSTANCE instance) {
+     Handle map(OpenFileMappingW(FILE_MAP_WRITE, FALSE, ipc_name(pid, L".state").c_str()));
+     Handle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, ipc_name(pid, L".ready").c_str()));
+     Handle stop(OpenEventW(SYNCHRONIZE, FALSE, ipc_name(pid, L".stop").c_str()));
++    // Claude Opus 5.5 (CGBJ-078): loaded by VIctory from its mods folder before the game starts, with no loader.
++    // Without the loader's objects, the session makes its own (a stop event never set: the session ends with the
++    // game window) and waits for this process's VIctory window itself, as the loader would have chosen it.
++    if (!map && !ready && !stop) {
++        gta6master_log::write("No loader: loaded as a mod; waiting for the game window.");
++        HWND window{};
++        for (int i = 0; i < 1800 && !window; ++i) {
++            for (const auto& target : victory_windows::find_targets())
++                if (target.pid == pid) window = target.window;
++            if (!window) Sleep(500);
++        }
++        if (!window) {
++            gta6master_log::write("Startup failed: no VIctory window in 15 minutes.");
++            gta6master_log::shutdown();
++            return 1;
++        }
++        // Give the game a moment to finish its start before the native hook goes in.
++        Sleep(5000);
++        map.value = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Session), nullptr);
++        ready.value = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        stop.value = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        if (map) {
++            SessionView own(map.value, FILE_MAP_WRITE);
++            if (own.data) own.data->game_window = reinterpret_cast<ULONG_PTR>(window);
++        }
++    }
+     if (!map || !ready || !stop) {
+         gta6master_log::write("Startup failed: loader IPC objects could not be opened.");
+         gta6master_log::shutdown();
