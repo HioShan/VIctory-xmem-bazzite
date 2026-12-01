@@ -44,8 +44,9 @@ Everything new is off by default unless the switch column says "on".
 | A GPU copy into a title texture also reaches the views placed over it before | `VICTORY_PLACED_COPIED=1` | upstream PR [#67](https://github.com/lobomfz/VIctory-xmem/pull/67), psychonaut0 |
 | Pipeline cache writes no longer wait on the disk during play (first-use pipelines written by a thread of their own, lists saved less often and only when changed) | on | upstream PR [#87](https://github.com/lobomfz/VIctory-xmem/pull/87), luniiya; authorship kept |
 | Small placed textures next to each other no longer invalidate each other; a deferred texture flip is pinned to the upload it was made for | on | YuKongA/VIctory-xmem `be5607f` (after LloydNicholson `0a46d83`), `2f60e67` (after trustno1-coder/VIctory-NVIDIA `3d65cbe`); authorship kept |
-| **Flicker fixes**: every shader-visible heap flips its uploaded slots; a flip is not dropped when our own unmaking cleared the slot meanwhile; an integer view is never kept shown for a float one (or the reverse), nor a render target across a switch to or from a placed texture. With them (and the stand-in's alpha left at 128) the shadows of bushes did not flicker in play, ray tracing off | on; `VICTORY_ANTI_FLICKER=0` for the old way | Slaktarn700/SlaktarnVI `dd0bd32` (ported) |
+| Flicker fixes: every shader-visible heap flips its uploaded slots; a flip is not dropped when our own unmaking cleared the slot meanwhile; an integer view is never kept shown for a float one (or the reverse), nor a render target across a switch to or from a placed texture. **Off by default**: in play (ray tracing off) the bushes in one place stopped flickering with them, but elsewhere the shadows of everything (bushes, palms, all of it) flickered; with them off they did not | `VICTORY_ANTI_FLICKER=1` | Slaktarn700/SlaktarnVI `dd0bd32` (ported) |
 | The alpha of the gray stand-in shown while a texture uploads | `VICTORY_NEUTRAL_ALPHA` (default 128; 0 hides what waits, as YuKongA `8cd5555` does, but here it made the shadows of bushes flicker hard: waiting foliage left the shadow map; 255 is SlaktarnVI's gray card) | ours |
+| **Range guard** for the long-session hang ([#57](https://github.com/lobomfz/VIctory-xmem/issues/57)): a thread of ours copies the title's range allocator nodes every 100 ms (`ReadProcessMemory`, read only, without the title's lock) and checks both of its doubly linked, 0xffff-ended lists: every link named back, no closed loop. Damage seen three reads in a row is logged once with the damaged nodes, their bytes in the last whole read and every node changed since, so the next hang shows whether the list links went wrong (a race) or other bytes landed there (a stray write). Allocator of this title build: node array `[+0x908f020]`, count `[+0x908f01c]` (5603 here), free-slot search start `[+0x908f02e]` (0xaf0); 20-byte nodes `u16 prev, next, prev2, next2, u32 start, size`. No cost seen in play | `VICTORY_RANGE_GUARD=1` | ours |
 | Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
 
 ## Measured
@@ -79,8 +80,9 @@ Since 1 December without `VICTORY_POOL_MOVE` and with `VICTORY_PAGES=0`: with bo
 and hedges jumped from frame to frame (ray tracing off); with both off they stay, frame generation on or off. Which of
 the two causes it is not known yet. Ray tracing (`VICTORY_BVH_BUILDER=1`) is off for now (see below).
 
-The BC7 fix, the pipeline-cache writes and the flicker fixes above are on by default and need no setting (1 December,
-evening: sharper picture, and the shadows of bushes stay put with the stand-in's alpha at 128).
+The BC7 fix, the pipeline-cache writes and YuKongA's texture fixes are on by default and need no setting (1 December,
+evening: a sharper picture). SlaktarnVI's flicker fixes are off by default since the same evening (with them the
+shadows of everything flickered in other places). We also play with `VICTORY_RANGE_GUARD=1` (see above).
 
 vkd3d-proton must carry upstream's `patches/vkd3d.patch` and `patches/vkd3d.dxil-spirv.patch` (`./setup.sh` builds
 it so): without the second, dxil-spirv refuses the RADV BVH64 opcode, the node-test probe fails with `E_INVALIDARG`
@@ -109,7 +111,8 @@ from the SDK's `signedbin`), not included here.
   [#57](https://github.com/lobomfz/VIctory-xmem/issues/57) shows the same watchdog on an RX 6800 XT after 10-24
   minutes; others have since seen it on RDNA 3 and RDNA 4, ray tracing on and off, and one report has it far more
   often in `diagnostics` builds (ours is a release build). `VICTORY_PAGES=0` did not prevent it here. What corrupts the
-  list is not known.
+  list is not known. The allocator it spins in sits in title memory the card may write (protection `0x22004`), which
+  with xmem the card reaches directly; `VICTORY_RANGE_GUARD=1` (above) is there to catch the damage when it happens.
 - **Ray tracing** with the hardware node test: the shadows of palm trees appeared and vanished from frame to frame.
   The #43 barrier above is the first candidate; not tried in play yet. Off for now.
 - **Series S** with xmem: the world stays black on this PC (only the interface shows).
