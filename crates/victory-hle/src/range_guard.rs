@@ -81,7 +81,9 @@ fn damaged(nodes: &[u8], first: usize) -> Vec<usize> {
     let mut walked = vec![false; count];
     let mut bad = Vec::new();
     for head in 0..first.min(count) {
-        if walked[head] {
+        // A head with no links is an empty bucket (seen in play: most of the
+        // 0xaf0 heads are, 0xffff 0xffff).
+        if walked[head] || word(nodes, head, 2) == NONE {
             continue;
         }
         let mut at = head;
@@ -174,13 +176,15 @@ fn guard(base: usize) {
         checks += 1;
         let bad = damaged(&nodes, usize::from(first));
         if bad.is_empty() {
-            if !told_consistent {
+            let rings = (0..usize::from(first).min(count)).filter(|&h| word(&nodes, h, 2) != NONE).count();
+            if !told_consistent && rings > 0 {
                 told_consistent = true;
                 tracing::info!(
                     array = format_args!("{array:#x}"),
                     count,
                     first,
-                    "range guard: the allocator's ring reads whole"
+                    rings,
+                    "range guard: the allocator's rings read whole (buckets with ranges: rings)"
                 );
             }
             if reported {
@@ -284,5 +288,12 @@ mod tests {
         assert_eq!(damaged(&nodes, 1), vec![0]);
         let nodes = ring(&[(1, 1), (0, NONE)]);
         assert_eq!(damaged(&nodes, 1), vec![1]);
+    }
+
+    #[test]
+    fn empty_buckets_are_no_damage() {
+        // Heads 0 and 1 empty, head 2 -> 3 -> 2.
+        let nodes = ring(&[(NONE, NONE), (NONE, NONE), (3, 3), (2, 2)]);
+        assert!(damaged(&nodes, 3).is_empty());
     }
 }
