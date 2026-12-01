@@ -566,6 +566,18 @@ fn upscaler() -> &'static Upscaler {
             Some("quality") => fsr(2.0 / 3.0, "FSR 4 Quality", "FSR4 Q"),
             Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),
             Some("performance") => fsr(0.5, "FSR 4 Performance", "FSR4 P"),
+            // The title's own upscale served by the PC's FidelityFX
+            // (VICTORY_FFX_HOST=1) at VICTORY_FFX_SCALE (Claude Opus 5.5,
+            // CGBJ-078: the panel said `1280x720 [Built in]` for 1440x810 by
+            // FSR 4).
+            _ if var("VICTORY_FFX_HOST").as_deref() == Some("1") => fsr(
+                var("VICTORY_FFX_SCALE")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|s| (0.25..=1.0).contains(s))
+                    .unwrap_or(2.0 / 3.0),
+                "FSR 4 (host)",
+                "FSR4 host",
+            ),
             _ => Upscaler {
                 scale: var("VICTORY_RENDER_SCALE")
                     .and_then(|v| v.parse::<f32>().ok())
