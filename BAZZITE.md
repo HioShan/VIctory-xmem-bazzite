@@ -25,6 +25,7 @@ Everything new is off by default unless the switch column says "on".
 | The panel says `FG:ON n` (frames shown a second) instead of a fixed `FG:OFF` | — | Ours |
 | The interface laid out on the 4K stage and scaled: without it Series X's interface is huge at a 1080p output | `VICTORY_LEGACY_UI=1` | v.victory and [zocram4cc/victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) (4 commits) |
 | The title's two deliberate stores to address 0 (hang handler of a cross-queue wait, heartbeat watchdog) made no-ops: under Wine a slow frame or a stall in the menus ended the game there | on; `VICTORY_TITLE_WATCHDOG=1` keeps them | zocram4cc `932517f`, `2cc75b4` |
+| What a GPU copy wrote into a texture is kept from an upload of title memory asked for by a list recorded before it but submitted after it, per level: no more garbage ("confetti") on baked decorations (faces, necks, shirts, prints) | on; `VICTORY_KEEP_GPU_WRITTEN=0` for the old way | upstream PR [#47](https://github.com/lobomfz/VIctory-xmem/pull/47), Unverifiedd; authorship kept |
 | Small textures written only through unordered access (the terrain's virtual-texture page table among them) get their host copy when a view of them is written into a view heap, not on a first use that may never come | on, up to 1024 KiB; `VICTORY_UNORDERED_NOW_KB=0` for the old way | SlaktarnVI `1afad58b7` |
 | Textures in use moved out of texture-pool blocks being emptied | `VICTORY_POOL_MOVE=1` | upstream PR [#31](https://github.com/lobomfz/VIctory-xmem/pull/31), Jenslee Dsouza |
 | Pool: tightest free range; the page mover no longer holds the title back; page-pool pages in the driver's tally | (see the PR) | upstream PR [#44](https://github.com/lobomfz/VIctory-xmem/pull/44), k-qno1 |
@@ -68,13 +69,16 @@ from the SDK's `signedbin`), not included here.
   and shooting then ran without a crash for the sessions tried so far (minutes, not hours).
 - **Near-shore sand** is drawn since the `VICTORY_MESH_ONE_DIM` change; at night it still looks darker than one might
   expect, most likely lighting with ray tracing off.
-- **Textures** go black or flicker for a moment while the world streams in, most in the city; PR #31/#44 help partly.
+- **Textures** go black or flicker for a moment while the world streams in, most in the city and right after entering a
+  shop; standing still they settle. PR #31/#44 help partly.
+- **Nights** are very dark at times: with ray tracing off, xmem's stand-in for the indirect light (`VICTORY_AMBIENT`,
+  0.8 of what the visible surfaces send out) has little to work from when everything on screen is dark.
 - **Series S** with xmem: the world stays black on this PC (only the interface shows).
 - In the city the title's own processor work (traffic, crowds) holds frames to ~30 at times.
 
 ## Credits
 
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors; [xmem](https://github.com/lobomfz/VIctory-xmem)
-by lobomfz and its contributors; zeex64 (ReVIctory), PedroRBC, SlaktarnVI, zocram4cc, v.victory, claude-enjoyer-6205,
+by lobomfz and its contributors; zeex64 (ReVIctory), PedroRBC, Unverifiedd, SlaktarnVI, zocram4cc, v.victory, claude-enjoyer-6205,
 MrSkelee, edsuuu, Jenslee Dsouza, k-qno1, Austin, ramc1312. Code in this branch was written with Claude (Anthropic) and
 reviewed with Codex (OpenAI).
