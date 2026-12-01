@@ -49,6 +49,9 @@ screen at least 5 ms after the one before (a made frame shown right after a real
 | xmem, Series X, 2560×1440 output | 36.6 fps | 47 ms | 0 |
 | A copy-based VIctory fork, Series S, 1080p, same PC | 25.1 fps | 129 ms | 70 |
 
+Long play sessions, with frames a second over time, memory and what was seen:
+[one hour, 1 December](bazzite-sessions/2026-12-01-one-hour.md) (no crash; real frames median 36.5, shown 71.7).
+
 ## Settings we play with
 
 ```sh
