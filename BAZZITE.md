@@ -14,16 +14,18 @@ dump. License: GPL-3.0-or-later, as upstream; every change keeps its author and 
 
 ## What this branch adds
 
-Everything new is off by default unless said otherwise.
+Everything new is off by default unless the switch column says "on".
 
 | Change | Switch | Where it comes from |
 |---|---|---|
-| **AMD frame generation presented by a thread of ours**: AMD's frame generation context alone (no AMD swap chain), the made frame shown at the midpoint between real frames, the interface laid over both frames (not interpolated). Through AMD's own swap chain under Proton the made frame left 0–1 ms after the real one, so it was never seen | `VICTORY_FRAMEGEN=1` + `VICTORY_FRAMEGEN_DIRECT=1` | Design after [claude-enjoyer-6205](https://github.com/claude-enjoyer-6205/claude-enjoyer-6205-victory)'s `direct` mode (`docs/frame-generation.md`); code written for xmem (`crates/victory-gpu/src/framegen/direct.rs`, `host/fgdirect.rs`) |
+| **Near-shore sand and terrain drawn again**: the terrain tessellation's indirect mesh records are `(n, 0, 0)` (the console's `DISPATCH_MESH_X` layout); both indirect clamps multiplied them out to zero groups, so the ground next to the water was not drawn at all (black and glossy at night, teal by day, with a jagged edge). A record with a nonzero first count now runs as `(n, 1, 1)` | on; `VICTORY_MESH_ONE_DIM=0` for the old way | zeex64, [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) `f165475` (also in VKtory), via upstream PR [#45](https://github.com/lobomfz/VIctory-xmem/pull/45) by PedroRBC; authorship kept |
+| **AMD frame generation presented by a thread of ours**: AMD's frame generation context alone (no AMD swap chain), the made frame shown at the midpoint between real frames, the interface laid over both frames (not interpolated). Through AMD's own swap chain under Proton the made frame left 0–1 ms after the real one, so it was never seen. Slots live until the card and the presenting thread are done with them, and only one thread calls into AMD's context at a time | `VICTORY_FRAMEGEN=1` + `VICTORY_FRAMEGEN_DIRECT=1` | Design after [claude-enjoyer-6205](https://github.com/claude-enjoyer-6205/claude-enjoyer-6205-victory)'s `direct` mode (`docs/frame-generation.md`); code written for xmem (`crates/victory-gpu/src/framegen/direct.rs`, `host/fgdirect.rs`) |
 | Frame generation through AMD's swap chain, fed by the host's FSR serving the title's own upscale | `VICTORY_FRAMEGEN=1` | Port of MrSkelee/VIctory-MrSkele-AMD's `ffx.rs` through our earlier fork; FSR provider 4.1.2, else the newest 3.1 |
 | Pacing switches for that swap chain (none helped under Proton) | `VICTORY_FRAMEGEN_VSYNC`, `_ASYNC`, `_PACING` | Ours |
 | The panel says `FG:ON n` (frames shown a second) instead of a fixed `FG:OFF` | — | Ours |
 | The interface laid out on the 4K stage and scaled: without it Series X's interface is huge at a 1080p output | `VICTORY_LEGACY_UI=1` | v.victory and [zocram4cc/victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) (4 commits) |
 | The title's two deliberate stores to address 0 (hang handler of a cross-queue wait, heartbeat watchdog) made no-ops: under Wine a slow frame or a stall in the menus ended the game there | on; `VICTORY_TITLE_WATCHDOG=1` keeps them | zocram4cc `932517f`, `2cc75b4` |
+| Small textures written only through unordered access (the terrain's virtual-texture page table among them) get their host copy when a view of them is written into a view heap, not on a first use that may never come | on, up to 1024 KiB; `VICTORY_UNORDERED_NOW_KB=0` for the old way | SlaktarnVI `1afad58b7` |
 | Textures in use moved out of texture-pool blocks being emptied | `VICTORY_POOL_MOVE=1` | upstream PR [#31](https://github.com/lobomfz/VIctory-xmem/pull/31), Jenslee Dsouza |
 | Pool: tightest free range; the page mover no longer holds the title back; page-pool pages in the driver's tally | (see the PR) | upstream PR [#44](https://github.com/lobomfz/VIctory-xmem/pull/44), k-qno1 |
 | Mesa: `image_heap_*` / `bindless_image_*` in `nir_lower_memory_model` (faces) | — | upstream PR [#43](https://github.com/lobomfz/VIctory-xmem/pull/43) `5c2d1e9`, Austin |
@@ -60,9 +62,12 @@ from the SDK's `signedbin`), not included here.
 
 ## Known issues
 
-- **Frame generation presented by us** crashed twice on the same staircase (the card read address 0, device removed) in
-  an earlier version; a later review found slots reused before the card and the presenting thread had finished with
-  them. The slot lifetime is fixed in this branch; a long session on that staircase is still to be done.
+- **Frame generation presented by us** crashed in earlier versions on the same staircase: the card read address 0
+  (slots reused before the card and the presenting thread had finished with them), and two command lists failed to
+  close at once (`E_INVALIDARG`: two threads in AMD's context). Both are fixed in this branch; the staircase, driving
+  and shooting then ran without a crash for the sessions tried so far (minutes, not hours).
+- **Near-shore sand** is drawn since the `VICTORY_MESH_ONE_DIM` change; at night it still looks darker than one might
+  expect, most likely lighting with ray tracing off.
 - **Textures** go black or flicker for a moment while the world streams in, most in the city; PR #31/#44 help partly.
 - **Series S** with xmem: the world stays black on this PC (only the interface shows).
 - In the city the title's own processor work (traffic, crowds) holds frames to ~30 at times.
@@ -70,5 +75,6 @@ from the SDK's `signedbin`), not included here.
 ## Credits
 
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors; [xmem](https://github.com/lobomfz/VIctory-xmem)
-by lobomfz and its contributors; zocram4cc, v.victory, claude-enjoyer-6205, MrSkelee, edsuuu, Jenslee Dsouza, k-qno1,
-Austin, ramc1312. Code in this branch was written with Claude (Anthropic) and reviewed with Codex (OpenAI).
+by lobomfz and its contributors; zeex64 (ReVIctory), PedroRBC, SlaktarnVI, zocram4cc, v.victory, claude-enjoyer-6205,
+MrSkelee, edsuuu, Jenslee Dsouza, k-qno1, Austin, ramc1312. Code in this branch was written with Claude (Anthropic) and
+reviewed with Codex (OpenAI).
