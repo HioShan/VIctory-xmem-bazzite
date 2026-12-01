@@ -509,7 +509,15 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = logical.min(WORKERS);
+        // `VICTORY_DSTORAGE_WORKERS` (1 to the logical processors): more
+        // workers to inflate and unpack BCPack on the CPU while the world
+        // streams in; else at most [`WORKERS`] (Claude Opus 5.5, CGBJ-078).
+        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .map_or(logical.min(WORKERS), |n| n.min(logical));
+        tracing::info!(workers, logical, "dstorage: workers asked");
         let priority = -1;
         let started = (0..workers)
             .filter(|i| {
