@@ -440,6 +440,17 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// `VICTORY_UNMAKE_NEUTRAL=1`: a slot whose view is undone ([`HostHeap::unmake`])
+/// shows the neutral gray texture, as a slot waiting for its texture does,
+/// instead of a null view: zeros read black, and green in the two-channel and
+/// YCoCg formats, so textures let go while still shown flashed black or green
+/// (trees while they stream in; idea from lobomfz/VIctory-xmem issue #37, an
+/// RX 9070 XT on Fedora). Off by default (Claude Opus 5.5, CGBJ-078).
+fn unmake_neutral() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNMAKE_NEUTRAL").is_some_and(|v| v == "1"))
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
@@ -2690,13 +2701,20 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) if unmake_neutral() => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                null_for(&view, self.at(index));
+                None
+            }
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
