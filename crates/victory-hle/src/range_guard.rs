@@ -72,56 +72,58 @@ fn word(nodes: &[u8], index: usize, field: usize) -> u16 {
     u16::from_le_bytes([nodes[at], nodes[at + 1]])
 }
 
-/// The nodes where one of the allocator's two linked lists (`prev`/`next`
-/// at +0/+2, `prev2`/`next2` at +4/+6) is damaged, at most 64, in order.
-/// Seen in play (01.12.2026): both are doubly linked lists ended by 0xffff,
-/// not rings, and a node off a list has 0xffff in both of its links. Damage:
-/// a link naming no node, a link not named back (where a loop joins one), or
-/// a closed loop no list start leads into (each of its nodes is named back,
-/// but no node with `prev` 0xffff reaches it). The title's walk at
-/// `+0xad522d` follows `next` and spins on such a loop.
-fn damaged(nodes: &[u8]) -> Vec<usize> {
+/// The nodes of a loop the title's walk at `+0xad522d` cannot leave, at most
+/// 64: following `next` from a node below `first` (the free-slot search's
+/// start) while the index stays below it, and coming back to a node already
+/// on the walk. A walk that reaches 0xffff, a node at or above `first`, or a
+/// node already known to lead out ends. That is the hang's own condition, no
+/// more: the first versions also took a link not named back for damage, and
+/// in play (02.12.2026, 64 min) the title kept such states for 25-34 s while
+/// it rebuilt the list, without a hang.
+fn damaged(nodes: &[u8], first: usize) -> Vec<usize> {
     let count = nodes.len() / NODE;
-    let mut bad = std::collections::BTreeSet::new();
-    for (back, ahead) in [(0usize, 2usize), (4, 6)] {
-        let mut reached = vec![false; count];
-        for i in 0..count {
-            let next = word(nodes, i, ahead);
-            if next != NONE {
-                let n = usize::from(next);
-                if n >= count || usize::from(word(nodes, n, back)) != i {
-                    bad.insert(i);
-                }
-            }
-            let prev = word(nodes, i, back);
-            if prev != NONE {
-                let p = usize::from(prev);
-                if p >= count || usize::from(word(nodes, p, ahead)) != i {
-                    bad.insert(i);
-                }
-            } else if next != NONE {
-                // A list's start: walk it.
-                let mut at = i;
-                let mut steps = 0;
-                while !reached[at] && steps <= count {
-                    reached[at] = true;
-                    let n = word(nodes, at, ahead);
-                    if n == NONE || usize::from(n) >= count {
-                        break;
-                    }
-                    at = usize::from(n);
-                    steps += 1;
-                }
-            }
+    let low = first.min(count);
+    // 0: not seen, 1: on the walk now, 2: known to lead out.
+    let mut state = vec![0u8; low];
+    let mut bad = Vec::new();
+    for start in 0..low {
+        if state[start] != 0 {
+            continue;
         }
-        // Linked, named back, and reached from no start: a closed loop.
-        for i in 0..count {
-            if !reached[i] && word(nodes, i, ahead) != NONE && word(nodes, i, back) != NONE {
-                bad.insert(i);
+        let mut path = Vec::new();
+        let mut at = start;
+        loop {
+            if at >= low {
+                break;
             }
+            match state[at] {
+                2 => break,
+                1 => {
+                    // Back on the walk: the loop is from `at` to the end of the path.
+                    let from = path.iter().position(|&n| n == at).unwrap_or(0);
+                    bad.extend(path[from..].iter().copied());
+                    break;
+                }
+                _ => {}
+            }
+            state[at] = 1;
+            path.push(at);
+            let next = word(nodes, at, 2);
+            if next == NONE {
+                break;
+            }
+            at = usize::from(next);
+        }
+        for &n in &path {
+            state[n] = 2;
+        }
+        if bad.len() >= 64 {
+            bad.truncate(64);
+            break;
         }
     }
-    bad.into_iter().take(64).collect()
+    bad.sort_unstable();
+    bad
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -185,7 +187,7 @@ fn guard(base: usize) {
             continue;
         }
         checks += 1;
-        let bad = damaged(&nodes);
+        let bad = damaged(&nodes, usize::from(first));
         if bad.is_empty() {
             let lists = (0..count).filter(|&i| word(&nodes, i, 0) == NONE && word(&nodes, i, 2) != NONE).count();
             if !told_consistent && lists > 0 {
@@ -267,7 +269,7 @@ fn report(nodes: &[u8], bad: &[usize], good: Option<&[u8]>, good_at: Instant, ar
 mod tests {
     use super::*;
 
-    /// Nodes with list 1 links as given and list 2 unlinked.
+    /// Nodes with `prev`/`next` as given and the second list unlinked.
     fn list(links: &[(u16, u16)]) -> Vec<u8> {
         let mut v = Vec::new();
         for &(prev, next) in links {
@@ -280,32 +282,25 @@ mod tests {
     }
 
     #[test]
-    fn whole_lists_and_nodes_off_them_read_whole() {
-        // 0 -> 2 -> 1 (ended), 3 -> 4 (ended), 5 off any list.
-        let nodes = list(&[(NONE, 2), (2, NONE), (0, 1), (NONE, 4), (3, NONE), (NONE, NONE)]);
-        assert!(damaged(&nodes).is_empty());
+    fn lists_that_lead_out_are_no_damage() {
+        // 0 -> 1 -> 2 -> end; 3 -> 5 (at or above `first` = 4) -> 3: the walk leaves at 5.
+        let nodes = list(&[(NONE, 1), (0, 2), (1, NONE), (NONE, 5), (NONE, NONE), (3, 3)]);
+        assert!(damaged(&nodes, 4).is_empty());
+        // A link not named back (seen in play while the title rebuilt its list) is no hang.
+        let nodes = list(&[(NONE, 1), (7, 2), (1, NONE)]);
+        assert!(damaged(&nodes, 3).is_empty());
     }
 
     #[test]
-    fn a_loop_is_found_where_it_joins_and_a_closed_one_too() {
-        // 0 -> 1 -> 2 -> 1: 2's next names 1, whose prev is 0.
+    fn a_loop_below_the_search_start_is_found() {
+        // 0 -> 1 -> 2 -> 1, all below `first` = 3.
         let nodes = list(&[(NONE, 1), (0, 2), (1, 1)]);
-        assert_eq!(damaged(&nodes), vec![2]);
-        // 1 <-> 2 closed, named back both ways, and no start leads in.
-        let nodes = list(&[(NONE, NONE), (2, 2), (1, 1)]);
-        assert_eq!(damaged(&nodes), vec![1, 2]);
-        // A link past the array.
-        let nodes = list(&[(NONE, 9), (NONE, NONE)]);
-        assert_eq!(damaged(&nodes), vec![0]);
-    }
-
-    #[test]
-    fn the_second_list_is_checked_too() {
-        let mut nodes = list(&[(NONE, NONE), (NONE, NONE)]);
-        // 0 -> 1 by next2, but 1's prev2 is 0xffff.
-        nodes[6..8].copy_from_slice(&1u16.to_le_bytes());
-        assert_eq!(damaged(&nodes), vec![0]);
-        nodes[NODE + 4..NODE + 6].copy_from_slice(&0u16.to_le_bytes());
-        assert!(damaged(&nodes).is_empty());
+        assert_eq!(damaged(&nodes, 3), vec![1, 2]);
+        // A node pointing at itself.
+        let nodes = list(&[(NONE, NONE), (1, 1)]);
+        assert_eq!(damaged(&nodes, 2), vec![1]);
+        // The same loop with `first` = 2: node 2 is a way out.
+        let nodes = list(&[(NONE, 1), (0, 2), (1, 1)]);
+        assert!(damaged(&nodes, 2).is_empty());
     }
 }
