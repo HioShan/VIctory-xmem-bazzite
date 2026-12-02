@@ -37,8 +37,19 @@
 //!   the title divided by it (+0x28f03e8) 49 s in.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//! - **Interface plane.** The title lays its interface out one to one on a
+//!   3840x2160 canvas: at a 2560x1440 output it is half again too large and
+//!   overlaps itself, at 1920x1080 twice. `VICTORY_UI_PLANE=3840x2160` gives
+//!   it the plane of its own it has on Series S: drawn at that size, presented
+//!   as a second plane and composed over the scene (`victory_gpu::compose`),
+//!   while the scene stays at the output size. See [`DEFAULTS`].
 
 use crate::frame_rate::Patched;
+
+#[cfg(any(windows, test))]
+mod ui_plane;
+#[cfg(any(windows, test))]
+mod viewbox;
 
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub(crate) const MODES: [(u32, u32); 5] = [
@@ -65,7 +76,9 @@ pub(crate) fn asked_output() -> Option<(u32, u32)> {
     size
 }
 
-pub(crate) fn parse_output(spec: &str) -> Option<(u32, u32)> {
+/// `<w>x<h>` if it is one of the title's modes (1280x720, 1664x936,
+/// 1920x1080, 2560x1440, 3840x2160).
+pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
     let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     MODES.contains(&size).then_some(size)
@@ -171,102 +184,58 @@ pub(crate) fn pool_check_code() -> Vec<u8> {
     c
 }
 
-/// The settings collection's copy (`0x1D70750`), which every settings store
-/// goes through (from VIctory-NVIDIA 0c0d466): its last store of the video
-/// block and the `vzeroupper` after it (11 bytes). The video settings start
-/// at collection `+0x450`: legacy UI flag `+0x638` (settings `+0x1E8`),
-/// legacy UI size `+0x63C/+0x640`, output size `+0x654/+0x658`.
-pub const SETTINGS_COPY: Site = Site {
-    at: 0x1d70b98,
-    what: "settings video block store",
-    bytes: &[0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00, 0xc5, 0xf8, 0x77],
-};
-
-/// Padding (`int3`) between two functions, inside the mapped code.
-pub const SETTINGS_CAVE_AT: usize = 0x55ff285;
-pub const SETTINGS_CAVE_LEN: usize = 59;
-static SETTINGS_CAVE_SPACE: [u8; SETTINGS_CAVE_LEN] = [0xcc; SETTINGS_CAVE_LEN];
-pub const SETTINGS_CAVE: Site = Site {
-    at: SETTINGS_CAVE_AT,
-    what: "settings patch cave",
-    bytes: &SETTINGS_CAVE_SPACE,
-};
-
-/// The UI memory pool's size, chosen at +0x247ad45..+0x247ad59 by the console
-/// the title runs as: `mov eax, 0x5200000` (Series S), `mov ecx, 0x4000000`
-/// (Series X), `cmovne rcx, rax`. [`UI_POOL`] is the Series X one,
-/// [`UI_POOL_S`] the Series S one; both are written, so either console gets
-/// the size asked for.
-pub const UI_POOL: Site = Site {
-    at: 0x247ad4a,
-    what: "UI memory pool size",
-    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04],
-};
-
-/// See [`UI_POOL`]: `mov eax, 0x5200000`, the size Series S takes.
-pub const UI_POOL_S: Site = Site {
-    at: 0x247ad45,
-    what: "UI memory pool size (Series S)",
-    bytes: &[0xb8, 0x00, 0x00, 0x20, 0x05],
-};
-
-/// `VICTORY_LEGACY_UI=1`: lay the UI out on the 3840x2160 stage its menus are
-/// authored for and scale it onto the output, as Series S does at 1080p.
-/// Without it, a 720p output lays the UI out on a 720p stage with 4K-sized
-/// content: menus and the HUD come out too large (VIctory-NVIDIA 01e35e4).
-pub fn legacy_ui() -> bool {
-    std::env::var_os("VICTORY_LEGACY_UI").is_some_and(|v| v == "1")
+fn output_patches(w: u32, h: u32) -> impl Iterator<Item = (&'static Site, Vec<u8>)> {
+    std::iter::once((&OUTPUT, output_code(w, h)))
+        .chain(((w, h) != (3840, 2160)).then(|| (&POOL_CHECK, pool_check_code())))
 }
 
-fn pair(w: u32, h: u32) -> [u8; 8] {
-    ((u64::from(h) << 32) | u64::from(w)).to_le_bytes()
+/// The interface plane's patches, when the switches ask for it and the size
+/// has a code: the scene stays at `w x h`, the interface goes to 3840x2160.
+fn ui_plane_patches(w: u32, h: u32) -> Option<Vec<(&'static Site, Vec<u8>)>> {
+    if !ui_plane::requested(
+        (w, h),
+        std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+        std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
+        std::env::var_os("VICTORY_PLANES").as_deref(),
+    ) {
+        return None;
+    }
+    let code = ui_plane::output_code(w, h)?;
+    Some(vec![
+        (&POOL_CHECK, pool_check_code()),
+        (&ui_plane::POOL, ui_plane::SPLIT_POOL.to_vec()),
+        (&OUTPUT, code),
+    ])
 }
 
-/// The code written in the cave: the copy's own store, then the legacy UI
-/// flag 1, the legacy UI size 3840x2160 and the output size, then the jump
-/// back after [`SETTINGS_COPY`].
-pub fn settings_cave_code(width: u32, height: u32) -> Vec<u8> {
-    let mut c = Vec::with_capacity(SETTINGS_CAVE_LEN);
-    c.extend_from_slice(&[0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00]); // vmovups [rsi+0x638], ymm0
-    c.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]); // mov byte [rsi+0x638], 1
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&pair(3840, 2160));
-    c.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0x00, 0x00]); // mov [rsi+0x63c], rax
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&pair(width, height));
-    c.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0x00, 0x00]); // mov [rsi+0x654], rax
-    c.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
-    let back = SETTINGS_COPY.at as i64 + SETTINGS_COPY.bytes.len() as i64
-        - (SETTINGS_CAVE_AT as i64 + c.len() as i64 + 5);
-    c.push(0xe9);
-    c.extend_from_slice(&(back as i32).to_le_bytes());
-    c
-}
+/// Applies the output patches to a prepared image before it is mapped.
+pub fn prepare_output(image: &mut crate::PreparedImage, w: u32, h: u32) -> anyhow::Result<()> {
+    use anyhow::Context as _;
 
-/// `jmp cave` and NOPs over the copy's last store.
-pub fn settings_copy_code() -> Vec<u8> {
-    let mut site = vec![0x90u8; SETTINGS_COPY.bytes.len()];
-    site[0] = 0xe9;
-    let to = SETTINGS_CAVE_AT as i64 - (SETTINGS_COPY.at as i64 + 5);
-    site[1..5].copy_from_slice(&(to as i32).to_le_bytes());
-    site
-}
-
-/// The UI pool size: two 3840x2160 legacy UI surfaces and two output targets
-/// of `width` x `height` at 4 bytes a pixel, rounded up to 2 MiB, and 16 MiB
-/// more for what the surfaces' tiling adds. As ported it was 0x4800000 (the
-/// sum for 1280x720 alone) whatever the output, and only for Series X: at
-/// 2560x1440 the title's own allocator ran out in the pool (from
-/// `create_committed3` through `XMemAlloc`) and stopped on its assertion (run
-/// sx-1440); the sum alone, 0x5c00000, was still short. The pool's left-over
-/// check ([`POOL_CHECK`]) goes with it. `op` is the instruction's opcode:
-/// 0xb9 (`mov ecx`, [`UI_POOL`]) or 0xb8 (`mov eax`, [`UI_POOL_S`]).
-pub fn ui_pool_code(op: u8, width: u32, height: u32) -> Vec<u8> {
-    let bytes = (2 * 3840 * 2160 + 2 * u64::from(width) * u64::from(height)) * 4;
-    let pool = u32::try_from(bytes.next_multiple_of(2 << 20) + (16 << 20)).unwrap_or(u32::MAX);
-    let mut c = vec![op];
-    c.extend_from_slice(&pool.to_le_bytes());
-    c
+    anyhow::ensure!(
+        MODES.contains(&(w, h)),
+        "Unsupported title output size {w}x{h}"
+    );
+    // The FSR path takes this one instead of `apply_asked`; the interface
+    // plane has to come with it, or the HUD keeps its 4K proportions.
+    let patches: Vec<(&'static Site, Vec<u8>)> = match ui_plane_patches(w, h) {
+        Some(ui) => ui,
+        None => output_patches(w, h).collect(),
+    };
+    for (site, code) in patches {
+        let start = image
+            .info
+            .rva_to_file_offset(site.at as u32)
+            .with_context(|| format!("Missing patch site for {}", site.what))?
+            as usize;
+        let bytes = image
+            .bytes
+            .get_mut(start..start + site.bytes.len())
+            .with_context(|| format!("Incomplete patch site for {}", site.what))?;
+        anyhow::ensure!(bytes == site.bytes, "Unexpected bytes for {}", site.what);
+        bytes[..code.len()].copy_from_slice(&code);
+    }
+    Ok(())
 }
 
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
@@ -342,6 +311,124 @@ pub(crate) const PICKER: Site = Site {
         0x28, 0xc3,
     ],
 };
+
+/// The settings' defaults, +0x5b37a20 (only from +0x5b37870, which builds
+/// the live settings before the device is made): `mov rax, 1080 << 32 |
+/// 1920 ; mov [rcx+204h], rax ; ret`.
+///
+/// The title's interface is laid out one to one on a 3840x2160 canvas: drawn
+/// on the screen at 2560x1440 it is half again too large, at 1920x1080 twice
+/// (at 3840x2160 it is right). Its settings have an
+/// interface plane of its own (`video/uiOverlay`, `video/uiResolution` at
+/// +0x1e8/+0x1ec/+0x1f0; the device's copy at +0xa9438ec..+0xa9438f4 by
+/// +0x1e0fb30, the interface size cache +0x92d7924 by +0x1de4030), made
+/// beside the back buffers by +0x5eb2590 and presented as a second plane
+/// (as on Series S, whose back buffer pool is sized for a 4K one). Its
+/// settings file does not set them for the device: they are its defaults'.
+pub(crate) const DEFAULTS: Site = Site {
+    at: 0x5b37a20,
+    what: "the settings' defaults (interface plane)",
+    bytes: &[
+        0x48, 0xb8, 0x80, 0x07, 0x00, 0x00, 0x38, 0x04, 0x00,
+        0x00, // mov rax, 1080 << 32 | 1920
+        0x48, 0x89, 0x81, 0x04, 0x02, 0x00, 0x00, // mov [rcx+204h], rax
+        0xc3, // ret
+    ],
+};
+
+/// +0x247ad45 in +0x247ad10: the back buffers' pool, `mov eax, 82 MB ; mov
+/// ecx, 64 MB` (and `cmovne rcx, rax` on Series S). The interface planes
+/// are made in it too (+0x5eb2590, first).
+pub(crate) const POOL_SIZE: Site = Site {
+    at: 0x247ad4a,
+    what: "the back buffers' pool size",
+    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04], // mov ecx, 4000000h
+};
+
+/// `VICTORY_UI_PLANE=<w>x<h>`: the title draws its interface on a plane of
+/// that size (3840x2160 is what it is laid out for), composed over the scene.
+/// `None` if unset or not one of the title's modes (said why).
+pub(crate) fn asked_ui_plane() -> Option<(u32, u32)> {
+    let spec = std::env::var("VICTORY_UI_PLANE").ok()?;
+    let size = parse_output(&spec);
+    if size.is_none() {
+        eprintln!(
+            "VIctory: VICTORY_UI_PLANE={spec}: expected one of the title's modes, e.g. 3840x2160"
+        );
+    }
+    size
+}
+
+/// A plane of `width` x `height` four-byte texels, in whole 64 KiB pages.
+fn plane_bytes(width: u32, height: u32) -> u64 {
+    (u64::from(width) * u64::from(height) * 4).div_ceil(0x10000) * 0x10000
+}
+
+/// The pool for two back buffers of `output` and two interface planes of
+/// `plane` (triple buffering off, as the settings have it), 16 MiB to spare,
+/// in 16 MiB steps; never below the title's own 64 MiB.
+pub(crate) fn pool_size(output: (u32, u32), plane: (u32, u32)) -> u32 {
+    let need = 2 * plane_bytes(output.0, output.1) + 2 * plane_bytes(plane.0, plane.1) + (16 << 20);
+    (need.div_ceil(16 << 20) * (16 << 20)).max(64 << 20) as u32
+}
+
+/// What goes at [`POOL_SIZE`]: `mov ecx, size`.
+pub(crate) fn pool_size_code(size: u32) -> Vec<u8> {
+    let mut c = vec![0xb9];
+    c.extend(size.to_le_bytes());
+    c
+}
+
+/// The defaults with an interface plane: the title's two stores, then
+/// `uiResolution` and `uiOverlay` (rcx: the settings). Run from a page of
+/// our own ([`defaults_code`] jumps to it).
+pub(crate) fn defaults_stub(width: u32, height: u32) -> Vec<u8> {
+    let mut c = DEFAULTS.bytes[..17].to_vec(); // the title's default size stored
+    c.extend([0x48, 0xb8]); // mov rax, height << 32 | width
+    c.extend((u64::from(height) << 32 | u64::from(width)).to_le_bytes());
+    c.extend([0x48, 0x89, 0x81, 0xec, 0x01, 0x00, 0x00]); // mov [rcx+1ech], rax
+    c.extend([0xc6, 0x81, 0xe8, 0x01, 0x00, 0x00, 0x01]); // mov byte [rcx+1e8h], 1
+    c.push(0xc3);
+    c
+}
+
+/// What goes at [`DEFAULTS`]: `mov rax, stub ; jmp rax`, the rest `int3`.
+pub(crate) fn defaults_code(stub: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0xb8];
+    c.extend(stub.to_le_bytes());
+    c.extend([0xff, 0xe0]);
+    c.resize(DEFAULTS.bytes.len(), 0xcc);
+    c
+}
+
+/// A page of our own, read and run only, holding `code`; kept for the run.
+#[cfg(windows)]
+fn code_page(code: &[u8]) -> Option<u64> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a fresh page of our own; written, then made read-and-run.
+    unsafe {
+        let page = VirtualAlloc(
+            std::ptr::null(),
+            0x1000,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if page.is_null() || code.len() > 0x1000 {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len());
+        let mut old = 0;
+        if VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return None;
+        }
+        FlushInstructionCache(GetCurrentProcess(), page, 0x1000);
+        Some(page as u64)
+    }
+}
 
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
@@ -429,7 +516,7 @@ pub(crate) unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 #[cfg(windows)]
 pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if code.len() > site.bytes.len() {
         return Patched::Failed("replacement longer than the bytes compared");
@@ -464,20 +551,36 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        if (w, h) != (3840, 2160) && legacy_ui() {
-            // The settings-cave route (VIctory-NVIDIA 0c0d466): the title's
-            // own settings get legacy UI flag 1, legacy UI size 3840x2160 and
-            // the output size, so the UI is laid out 4K and scaled.
-            asked.push((&SETTINGS_CAVE, settings_cave_code(w, h), format!("{w}x{h}")));
-            asked.push((&SETTINGS_COPY, settings_copy_code(), format!("{w}x{h}")));
-            asked.push((&UI_POOL, ui_pool_code(0xb9, w, h), format!("{w}x{h}")));
-            asked.push((&UI_POOL_S, ui_pool_code(0xb8, w, h), format!("{w}x{h}")));
-            // A pool larger than its back buffers is more than 2 MB left over.
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        // (`VICTORY_UI_PLANE`, on at 1920x1080 unless 0; 1280x720 with
+        // `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`) The interface on
+        // its own 3840x2160 plane over the scene, as Series S draws it, so the
+        // HUD keeps its 4K proportions instead of growing with fewer lines.
+        let split_code = ui_plane::requested(
+            (w, h),
+            std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+            std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
+            std::env::var_os("VICTORY_PLANES").as_deref(),
+        )
+        .then(|| ui_plane::output_code(w, h))
+        .flatten()
+        .filter(|_| unsafe {
+            [&OUTPUT, &POOL_CHECK, &ui_plane::POOL]
+                .iter()
+                .all(|site| matches(base, size, site) == Patched::Done)
+        });
+        if let Some(code) = split_code {
+            let value = format!("{w}x{h} scene, 3840x2160 interface");
+            asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
+            asked.push((
+                &ui_plane::POOL,
+                ui_plane::SPLIT_POOL.to_vec(),
+                value.clone(),
+            ));
+            asked.push((&OUTPUT, code, value));
         } else {
-            asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-            if (w, h) != (3840, 2160) {
-                asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            asked.extend(output_patches(w, h).map(|(site, code)| (site, code, format!("{w}x{h}"))));
+            if viewbox::requested((w, h), std::env::var_os("VICTORY_UI_VIEWBOX").as_deref()) {
+                asked.push((&viewbox::SITE, viewbox::FITTED.to_vec(), format!("{w}x{h}")));
             }
         }
     }
@@ -494,6 +597,77 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
         asked.push((&HEARTBEAT, WATCHDOG_CODE.to_vec(), "goes on".to_owned()));
     }
+    if let Some(plane) = asked_ui_plane() {
+        let output = asked_output().unwrap_or((3840, 2160));
+        // SAFETY: the caller's promise.
+        unsafe { push_ui_plane(base, size, output, plane, &mut asked) };
+    }
+    // SAFETY: the caller's promise.
+    unsafe { write_all(base, size, asked) };
+}
+
+/// The interface plane alone, for a title whose output is set elsewhere
+/// (the FSR 4K path, `output` 3840x2160).
+///
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+pub unsafe fn apply_ui_plane(base: usize, size: usize, output: (u32, u32)) {
+    let Some(plane) = asked_ui_plane() else {
+        return;
+    };
+    let mut asked = Vec::new();
+    // SAFETY: the caller's promise.
+    unsafe { push_ui_plane(base, size, output, plane, &mut asked) };
+    // SAFETY: the caller's promise.
+    unsafe { write_all(base, size, asked) };
+}
+
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+unsafe fn push_ui_plane(
+    base: usize,
+    size: usize,
+    output: (u32, u32),
+    (w, h): (u32, u32),
+    asked: &mut Vec<(&'static Site, Vec<u8>, String)>,
+) {
+    // The pool check must not stop a pool left larger than the title's.
+    if !asked.iter().any(|(site, ..)| site.at == POOL_CHECK.at) {
+        asked.push((
+            &POOL_CHECK,
+            pool_check_code(),
+            format!("interface plane {w}x{h}"),
+        ));
+    }
+    let pool = pool_size(output, (w, h));
+    asked.push((
+        &POOL_SIZE,
+        pool_size_code(pool),
+        format!("{} MiB", pool >> 20),
+    ));
+    // SAFETY: the defaults' site is checked byte for byte before it is
+    // written; the page is ours and outlives the title.
+    let found = unsafe { matches(base, size, &DEFAULTS) };
+    match (found, code_page(&defaults_stub(w, h))) {
+        (Patched::Done, Some(stub)) => asked.push((
+            &DEFAULTS,
+            defaults_code(stub),
+            format!("interface plane {w}x{h}"),
+        )),
+        (found, stub) => tracing::warn!(
+            ?found,
+            stub = stub.is_some(),
+            "resolution: no interface plane, the defaults are not the expected ones"
+        ),
+    }
+}
+
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+unsafe fn write_all(base: usize, size: usize, asked: Vec<(&Site, Vec<u8>, String)>) {
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
@@ -533,18 +707,6 @@ mod tests {
         assert_eq!(parse_render_scale("1.5"), None);
     }
 
-    #[test]
-    fn the_ui_pool_holds_two_4k_ui_surfaces_two_outputs_and_room() {
-        assert_eq!(ui_pool_code(0xb9, 1280, 720)[1..], 0x580_0000u32.to_le_bytes());
-        assert_eq!(ui_pool_code(0xb9, 2560, 1440)[1..], 0x6c0_0000u32.to_le_bytes());
-        assert_eq!(ui_pool_code(0xb9, 1920, 1080)[1..], 0x600_0000u32.to_le_bytes());
-        assert_eq!(ui_pool_code(0xb9, 1920, 1080)[0], UI_POOL.bytes[0], "mov ecx, imm32");
-        assert_eq!(ui_pool_code(0xb8, 1920, 1080)[0], UI_POOL_S.bytes[0], "mov eax, imm32");
-        assert_eq!(UI_POOL.at, UI_POOL_S.at + UI_POOL_S.bytes.len(), "eax's mov just before ecx's");
-    }
-
-    /// The calls and loads in the bytes compared are the ones the
-    /// replacement keeps.
     #[test]
     fn the_output_block_is_the_titles() {
         let b = OUTPUT.bytes;
@@ -595,6 +757,43 @@ mod tests {
     }
 
     #[test]
+    fn the_interface_plane_codes() {
+        // The defaults are the title's: 1920x1080 stored at +204h, then ret.
+        assert_eq!(DEFAULTS.bytes[2..10], (1080u64 << 32 | 1920).to_le_bytes());
+        assert_eq!(
+            DEFAULTS.bytes[10..17],
+            [0x48, 0x89, 0x81, 0x04, 0x02, 0x00, 0x00]
+        );
+        let stub = defaults_stub(3840, 2160);
+        assert_eq!(
+            stub[..17],
+            DEFAULTS.bytes[..17],
+            "the title's own store first"
+        );
+        assert_eq!(stub[17..19], [0x48, 0xb8]);
+        assert_eq!(stub[19..27], (2160u64 << 32 | 3840).to_le_bytes());
+        assert_eq!(stub[27..34], [0x48, 0x89, 0x81, 0xec, 0x01, 0x00, 0x00]);
+        assert_eq!(stub[34..41], [0xc6, 0x81, 0xe8, 0x01, 0x00, 0x00, 0x01]);
+        assert_eq!(stub[41..], [0xc3]);
+        let jump = defaults_code(0x1122_3344_5566_7788);
+        assert_eq!(jump.len(), DEFAULTS.bytes.len());
+        assert_eq!(jump[..2], [0x48, 0xb8]);
+        assert_eq!(jump[2..10], 0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(jump[10..12], [0xff, 0xe0], "jmp rax");
+        assert!(jump[12..].iter().all(|&b| b == 0xcc));
+        // The pool: the title's own 64 MiB is what is replaced.
+        assert_eq!(POOL_SIZE.bytes, pool_size_code(64 << 20));
+        assert_eq!(
+            pool_size((3840, 2160), (0, 0)) >> 20,
+            80,
+            "never below the scene's need"
+        );
+        // 1440p scene, 4K interface: 2 x 14.06 MiB + 2 x 31.69 MiB + 16 MiB -> 112 MiB.
+        assert_eq!(pool_size((2560, 1440), (3840, 2160)), 112 << 20);
+        assert_eq!(pool_size((1280, 720), (1280, 720)), 64 << 20);
+    }
+
+    #[test]
     fn the_scale_codes() {
         let own = own_scale_code(0.5);
         assert_eq!(own[..6], OWN_SCALE.bytes[..6]);
@@ -630,7 +829,7 @@ mod tests {
     #[test]
     fn a_site_is_written_only_over_its_bytes() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualFree,
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ,
         };
         // SAFETY: fresh memory of our own, read-only to code as the image's is.
         unsafe {

@@ -20,7 +20,7 @@ pub(crate) mod ahead;
 pub(crate) mod ledger;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -367,8 +367,8 @@ type TwinPart = (
 /// The buffer [`twin_copy`] copies through, with the two host copies it was
 /// made for (their addresses) and every level and layer of the view's.
 struct Twin {
-    from: usize,
-    to: usize,
+    from: u64,
+    to: u64,
     buffer: ID3D12Resource,
     parts: Vec<TwinPart>,
 }
@@ -381,16 +381,144 @@ unsafe impl Sync for Twin {}
 /// The copy buffers of [`twin_copy`], by the placed view's texture.
 static TWINS: Mutex<Option<HashMap<usize, Arc<Twin>>>> = Mutex::new(None);
 
+type TextureCopy = Arc<crate::resource::HostTexture>;
+type CopyOrigin = (usize, [u32; 14], Weak<crate::resource::HostTexture>);
+static COPY_ORIGINS: Mutex<Option<HashMap<u64, CopyOrigin>>> = Mutex::new(None);
+
+fn copy_origin(address: u64, desc: &[u32; 14]) -> Option<(TextureCopy, u32)> {
+    let map = COPY_ORIGINS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, source_desc, source) = map.as_ref()?.get(&address)?;
+    Some((
+        source.upgrade()?,
+        crate::resource::twin_levels(desc, source_desc)?,
+    ))
+}
+
+pub(crate) fn has_copy_origin(address: u64, desc: &[u32; 14]) -> bool {
+    crate::resource::placed_copied() && copy_origin(address, desc).is_some()
+}
+
+/// A sampled placed view. The original host copy is looked up again at
+/// submission, where the preceding lists' writes are known.
+pub(crate) struct LateView {
+    view: crate::resource::Placed,
+    to: TextureCopy,
+    address: u64,
+    desc: [u32; 14],
+}
+
+impl LateView {
+    fn new(resource: This, to: &TextureCopy) -> Option<Self> {
+        if !crate::resource::placed_copied() || !keep_gpu_written() {
+            return None;
+        }
+        let view = crate::resource::Placed::for_upload(resource)?;
+        let (at, desc) = crate::resource::texture_memory(resource)?;
+        // SAFETY: the title's 56-byte description, including its padding.
+        let desc = unsafe {
+            std::ptr::from_ref(&desc)
+                .cast::<[u32; 14]>()
+                .read_unaligned()
+        };
+        Some(Self {
+            view,
+            to: to.clone(),
+            address: at as u64,
+            desc,
+        })
+    }
+
+    pub(crate) fn key(&self) -> u64 {
+        self.to.serial
+    }
+
+    fn copy(&self, mask: impl Fn(&TextureCopy) -> u64) -> Option<LateCopy> {
+        let (from, levels) = copy_origin(self.address, &self.desc)?;
+        let written = mask(&from);
+        if written == 0 || from.serial == self.to.serial {
+            return None;
+        }
+        let already = mask(&self.to);
+        let twin = twin_buffer(self.view.this() as usize, &from, &self.to, levels)?;
+        let parts: Vec<_> = twin
+            .parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, part)| {
+                let bit = |sub| 1u64.checked_shl(sub).unwrap_or(0);
+                (written & bit(part.0) != 0 && already & bit(part.2) == 0).then_some(i)
+            })
+            .collect();
+        (!parts.is_empty()).then(|| LateCopy {
+            from,
+            to: self.to.clone(),
+            twin,
+            parts,
+        })
+    }
+
+    pub(crate) fn submitted_copy(&self) -> Option<LateCopy> {
+        self.copy(|copy| copy.gpu_written.submitted_of(0, 64))
+    }
+
+    fn record_same_list(&self, list: &HostList) {
+        let Some(copy) = self.copy(|copy| list.recorded_texture_writes(copy)) else {
+            return;
+        };
+        list.settle(&copy.from, 0x800);
+        list.settle(&copy.to, 0x400);
+        copy.record(&list.list);
+        for &i in &copy.parts {
+            list.note_gpu_written(self.view.this(), Some(copy.twin.parts[i].2));
+        }
+        list.keep(&copy.twin.buffer);
+        host_written_view(self.view.this());
+    }
+
+    pub(crate) fn mark_written(&self, copy: &LateCopy) {
+        for &i in &copy.parts {
+            let sub = copy.twin.parts[i].2;
+            copy.to
+                .gpu_written
+                .submit(copy.to.gpu_written.record(Some(sub)));
+        }
+        host_written_view(self.view.this());
+        if copy
+            .to
+            .grown
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            crate::descriptor::host::levels_changed_after(self.address);
+        }
+    }
+}
+
+pub(crate) struct LateCopy {
+    pub(crate) from: TextureCopy,
+    pub(crate) to: TextureCopy,
+    twin: Arc<Twin>,
+    parts: Vec<usize>,
+}
+
+impl LateCopy {
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        let parts: Vec<_> = self.parts.iter().map(|&i| &self.twin.parts[i]).collect();
+        record_twin_parts(
+            list,
+            &self.twin,
+            &self.from.texture,
+            &self.to.texture,
+            &parts,
+        );
+    }
+}
+
 /// `list` has just copied into subresource `source_sub` (`None`: every one)
 /// of title texture `source`: the same goes into `placed`, the texture of a
 /// view of `levels` levels the title placed over it, laid out alike
 /// (`crate::resource::placed_twins`, `VICTORY_PLACED_COPIED`), through a
-/// buffer, since the two may be of two block formats. The first time, and
-/// whenever either host copy is another than the one the buffer was made
-/// for, every level of `placed` is copied, made whole first: it was filled
-/// from title memory, which the copy never reached. `placed` then counts as
-/// written by the host ([`host_written_view`]): no upload from title memory
-/// goes over it. False if nothing was recorded.
+/// buffer, since the two may be of two block formats. Only the affected
+/// levels count as written by the host. False if nothing was recorded.
 pub(crate) fn twin_copy(
     list: &HostList,
     placed: This,
@@ -400,50 +528,63 @@ pub(crate) fn twin_copy(
 ) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let first = !host_wrote(placed as usize);
-    if first {
-        crate::resource::want_level(placed, 0);
-    }
     let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+        crate::resource::copy_target(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
-    let Some(host) = host() else { return false };
-    let (to_key, from_key) = (to.as_raw() as usize, from.as_raw() as usize);
-    let kept = {
-        let map = TWINS.lock().unwrap_or_else(|e| e.into_inner());
-        map.as_ref()
-            .and_then(|map| map.get(&(placed as usize)))
-            .filter(|twin| twin.from == from_key && twin.to == to_key)
-            .cloned()
+    if to.serial == from.serial {
+        return false;
+    }
+    let Some(twin) = twin_buffer(placed as usize, &from, &to, levels) else {
+        return false;
     };
-    let (twin, made) = match kept {
-        Some(twin) => (twin, false),
-        None => {
-            let Some(twin) = twin_parts(host, placed, source, from, to, levels) else {
-                return false;
-            };
-            let twin = Arc::new(twin);
-            TWINS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(HashMap::new)
-                .insert(placed as usize, twin.clone());
-            (twin, true)
-        }
-    };
-    let parts: Vec<&TwinPart> = match source_sub {
-        Some(sub) if !first && !made => match twin.parts.iter().find(|part| part.0 == sub) {
-            Some(part) => vec![part],
-            // A level the view does not show.
-            None => return false,
-        },
-        _ => twin.parts.iter().collect(),
-    };
+    let parts: Vec<_> = twin
+        .parts
+        .iter()
+        .filter(|part| source_sub.is_none_or(|sub| part.0 == sub))
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, placed, COPY_DEST);
+    record_twin_parts(&list.list, &twin, &from.texture, &to.texture, &parts);
+    for part in parts {
+        list.note_gpu_written(placed, Some(part.2));
+    }
+    list.keep(&twin.buffer);
+    host_written_view(placed);
+    true
+}
+
+fn twin_buffer(
+    view: usize,
+    from: &crate::resource::HostTexture,
+    to: &crate::resource::HostTexture,
+    levels: u32,
+) -> Option<Arc<Twin>> {
+    let mut map = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if let Some(twin) = map.get(&view)
+        && twin.from == from.serial
+        && twin.to == to.serial
+    {
+        return Some(twin.clone());
+    }
+    let twin = Arc::new(twin_parts(host()?, from, to, levels)?);
+    map.insert(view, twin.clone());
+    Some(twin)
+}
+
+fn record_twin_parts(
+    list: &ID3D12GraphicsCommandList,
+    twin: &Twin,
+    from: &ID3D12Resource,
+    to: &ID3D12Resource,
+    parts: &[&TwinPart],
+) {
     let part = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -465,40 +606,20 @@ pub(crate) fn twin_copy(
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| {
-        format!(
-            "twin copy of {source:?} subresource {source_sub:?} into {placed:?} ({} parts)",
-            parts.len()
-        )
-    });
     // SAFETY: an open list and live resources in the states set above; the
     // buffer holds every part's rows and rests in the common state between
     // copies, as in `alias`.
     unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&twin.buffer, common, written)]);
-        for &&(from_sub, ref of_written, _, _) in &parts {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, from_sub), None);
+        list.ResourceBarrier(&[crate::host::transition(&twin.buffer, common, written)]);
+        for &&(from_sub, ref of_written, _, _) in parts {
+            list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, from_sub), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&twin.buffer, written, read)]);
-        for &&(_, _, to_sub, ref of_read) in &parts {
-            list.list
-                .CopyTextureRegion(&part(to, to_sub), 0, 0, 0, &rows(of_read), None);
+        list.ResourceBarrier(&[crate::host::transition(&twin.buffer, written, read)]);
+        for &&(_, _, to_sub, ref of_read) in parts {
+            list.CopyTextureRegion(&part(to, to_sub), 0, 0, 0, &rows(of_read), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&twin.buffer, read, common)]);
+        list.ResourceBarrier(&[crate::host::transition(&twin.buffer, read, common)]);
     }
-    list.keep(&twin.buffer);
-    host_written_view(placed);
-    // The slots that show the view are made again once the copy has run:
-    // its host copy may be a new one, made whole above.
-    if made && let Some((at, _)) = crate::resource::texture_memory(placed) {
-        crate::descriptor::host::levels_changed_after(at as u64);
-    }
-    true
 }
 
 /// The parts and the buffer of [`twin_copy`] for host copies `from` (of
@@ -507,14 +628,12 @@ pub(crate) fn twin_copy(
 /// than `from`, and each pair of parts laid out alike. `None` if not.
 fn twin_parts(
     host: &crate::host::Host,
-    placed: This,
-    source: This,
-    from: &ID3D12Resource,
-    to: &ID3D12Resource,
+    from: &crate::resource::HostTexture,
+    to: &crate::resource::HostTexture,
     levels: u32,
 ) -> Option<Twin> {
     // SAFETY: live textures.
-    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let (of_from, of_to) = unsafe { (from.texture.GetDesc(), to.texture.GetDesc()) };
     // (A volume's slices are one part.)
     let layers = |d: &D3D12_RESOURCE_DESC| {
         if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -524,11 +643,15 @@ fn twin_parts(
         }
     };
     let (from_levels, to_levels) = (u32::from(of_from.MipLevels), u32::from(of_to.MipLevels));
-    let parts = to_levels * layers(&of_to);
+    let first = from.base.max(to.base);
+    let last = (from.base + from_levels)
+        .min(to.base + to_levels)
+        .min(levels);
+    let parts = last.saturating_sub(first) * layers(&of_to);
     if of_from.Dimension != of_to.Dimension
         || layers(&of_from) != layers(&of_to)
-        || to_levels != levels
-        || to_levels > from_levels
+        || of_from.SampleDesc.Count != 1
+        || of_to.SampleDesc.Count != 1
         || parts == 0
         || parts > ALIAS_PARTS
     {
@@ -539,8 +662,9 @@ fn twin_parts(
     let mut pairs = Vec::with_capacity(parts as usize);
     let mut offset = 0u64;
     for layer in 0..layers(&of_to) {
-        for level in 0..to_levels {
-            let (from_sub, to_sub) = (layer * from_levels + level, layer * to_levels + level);
+        for level in first..last {
+            let from_sub = layer * from_levels + level - from.base;
+            let to_sub = layer * to_levels + level - to.base;
             let mut rows = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
             let mut bytes = [0u64; 2];
             // SAFETY: plain queries; the out pointers are ours and hold one
@@ -591,8 +715,8 @@ fn twin_parts(
         )
     });
     tracing::info!(
-        view = ?placed,
-        texture = ?source,
+        view = to.serial,
+        texture = from.serial,
         width = of_from.Width,
         height = of_from.Height,
         parts,
@@ -602,8 +726,8 @@ fn twin_parts(
         "a view placed over a texture the host copies into: the copies go into its texture too (VICTORY_PLACED_COPIED)"
     );
     Some(Twin {
-        from: from.as_raw() as usize,
-        to: to.as_raw() as usize,
+        from: from.serial,
+        to: to.serial,
         buffer,
         parts: pairs,
     })
@@ -882,6 +1006,15 @@ pub(crate) fn host_written(resource: This) {
                         resource as usize,
                     ),
                 );
+            if crate::resource::placed_copied()
+                && let Some(copy) = crate::resource::made_copy(resource)
+            {
+                COPY_ORIGINS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(HashMap::new)
+                    .insert(at as u64, (resource as usize, words, Arc::downgrade(&copy)));
+            }
         }
     }
 }
@@ -966,6 +1099,13 @@ pub(crate) fn forget(resource: usize) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, d| d.5 != resource);
+        if let Some(map) = COPY_ORIGINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            map.retain(|_, origin| origin.0 != resource);
+        }
     }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
@@ -1061,6 +1201,13 @@ pub(crate) struct Digest(pub(crate) u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    if crate::resource::placed_copied()
+        && let Some(copy) = crate::resource::host_copy(resource)
+        && let Some(view) = LateView::new(resource, &copy)
+    {
+        view.record_same_list(list);
+        list.sync_placed_view(view);
+    }
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1068,7 +1215,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too. With
-    // `VICTORY_KEEP_GPU_WRITTEN` (on) level by level: the levels copies
+    // `VICTORY_KEEP_GPU_WRITTEN` works level by level: the levels copies
     // write keep them, the others still come from title memory, so the
     // upload is asked for while there is such a level among those from
     // `first` on, and what it leaves out is decided when the list is
@@ -1119,11 +1266,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     });
 }
 
-/// `VICTORY_KEEP_GPU_WRITTEN` (on; `0` turns it off): an upload from title
+/// `VICTORY_KEEP_GPU_WRITTEN=1`: an upload from title
 /// memory leaves out the levels the host GPU copied into, also when the
 /// copy was recorded after the upload was asked for and submitted before it
 /// ([`GpuWritten`]). Off, a texture the host copied into is not uploaded
 /// again from the copy's recording on, and nothing else is kept.
+///
+/// On by default on this branch (`=0` turns it off; Claude Opus 5.5,
+/// CGBJ-087): upstream made it opt-in in #83 for a reported regression, and
+/// on an RX 9070 XT without ray tracing the shadows of vegetation flickered
+/// without it and did not with it (02.12.2026).
 pub(crate) fn keep_gpu_written() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1268,7 +1420,12 @@ fn title_levels_left(resource: This, first: u32) -> bool {
         let written = &copy.gpu_written;
         // (The upload begins at the host copy's first level at least.)
         let first = first.saturating_sub(copy.base).min(written.levels - 1);
-        written.recorded.load(Relaxed) != 0 && written.whole_from.load(Relaxed) > first
+        let count = (written.levels - first) as usize;
+        written.recorded.load(Relaxed) != 0
+            && (written.whole_from.load(Relaxed) > first
+                || (0..written.layers).any(|layer| {
+                    written.submitted_of(layer * written.levels + first, count) != low_bits(count)
+                }))
     })
 }
 

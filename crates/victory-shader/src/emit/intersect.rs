@@ -27,8 +27,11 @@
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
 
-use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, RootType, Term, V, Why, flags, pred};
+use super::{
+    Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, RootType, Term, V, Why, flags, pred,
+};
 use crate::bvh;
+use crate::emit::node_probe::{card_pointer, card_result};
 use crate::resource::BvhNodes;
 
 #[cfg(test)]
@@ -294,6 +297,10 @@ impl<'a> Lower<'a> {
             let mut words = vec![lane, visit, pointer, self.as_int(ray.extent)];
             words.extend(results.iter().map(|r| r.0));
             words.extend(raw);
+            words.extend(match at {
+                NodeAt::Memory { low, high, .. } => [low, high],
+                NodeAt::Buffer { .. } => [zero, zero],
+            });
             for (k, w) in words.into_iter().enumerate() {
                 self.loop_probe_store_at(RING, slot, RING_WORDS, k as u32, w);
             }
@@ -540,29 +547,20 @@ impl<'a> Lower<'a> {
         let i64t = self.s.m.int(64);
         let first = self.s.m.cast(c, Cast::ZExt, card[2], i64t);
         let held = self.s.m.cast(c, Cast::ZExt, card[3], i64t);
+        let box32 = self.s.m.i32(5);
+        let wide = self.s.m.cmp(c, pred::EQ, kind, box32);
+        let tail = self.s.m.cast(c, Cast::ZExt, wide, i64t);
+        let end = self.s.m.bin(c, Bin::Add, number, tail);
         let from = self.s.m.bin(c, Bin::Sub, number, first);
+        let last_from = self.s.m.bin(c, Bin::Sub, end, first);
         let on_card = self.s.m.cmp(c, pred::IULT, from, held);
-        let spanned = self.s.m.cmp(c, pred::IULE, number, last);
+        let last_on_card = self.s.m.cmp(c, pred::IULT, last_from, held);
+        let on_card = self.s.m.bin(c, Bin::And, on_card, last_on_card);
+        let spanned = self.s.m.cmp(c, pred::IULE, end, last);
         let there = self.s.m.bin(c, Bin::And, on_card, spanned);
-        let k3 = self.s.m.int_const(i64t, 3);
-        let k6 = self.s.m.int_const(i64t, 6);
-        let k8 = self.s.m.int_const(i64t, 8);
-        let k16 = self.s.m.int_const(i64t, 16);
-        let k40 = self.s.m.int_const(i64t, 40);
-        let c0 = self.s.m.cast(c, Cast::ZExt, card[0], i64t);
-        let c1 = self.s.m.cast(c, Cast::ZExt, card[1], i64t);
-        let base_lo = self.s.m.bin(c, Bin::Shl, c0, k8);
-        let base_hi = self.s.m.bin(c, Bin::Shl, c1, k40);
-        let base48 = self.s.m.bin(c, Bin::Or, base_lo, base_hi);
-        let base_shl = self.s.m.bin(c, Bin::Shl, base48, k16);
-        let base_va = self.s.m.bin(c, Bin::AShr, base_shl, k16);
-        let node_off = self.s.m.bin(c, Bin::Shl, from, k6);
-        let node_va = self.s.m.bin(c, Bin::Add, base_va, node_off);
-        let node_id = self.s.m.bin(c, Bin::LShr, node_va, k3);
-        let addr_mask = self.s.m.int_const(i64t, ((1i64 << 42) - 1) << 3);
-        let node_id = self.s.m.bin(c, Bin::And, node_id, addr_mask);
-        let kind = self.s.m.cast(c, Cast::ZExt, kind, i64t);
-        let pointer = self.s.m.bin(c, Bin::Or, node_id, kind);
+        let triangle_limit = self.s.m.i32(4);
+        let triangle = self.s.m.cmp(c, pred::IULT, kind, triangle_limit);
+        let pointer = card_pointer(&mut self.s, c, [card[0], card[1]], from, kind);
         let nowhere = self.s.m.int_const(i64t, -1);
         let pointer = self.s.m.select(c, there, pointer, nowhere);
         let (low, high) = self.split64(pointer);
@@ -584,7 +582,9 @@ impl<'a> Lower<'a> {
             &args,
         );
         self.s.flags |= flags::INT64;
-        std::array::from_fn(|k| self.s.m.extract(c, found, k as u32))
+        let yes = self.s.m.bin(c, Bin::And, triangle, there);
+        let missing_triangle = self.s.m.cmp(c, pred::NE, triangle, yes);
+        card_result(&mut self.s, c, missing_triangle, found)
     }
 
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
@@ -857,10 +857,7 @@ impl<'a> Lower<'a> {
         let missed = self.s.m.select(c, facing_away, near, far);
         let t = self.s.m.select(c, hit, t, missed);
         let weight = |l: &mut Self, n: V| {
-            let (first, second) = (
-                l.s.m.cmp(c, pred::EQ, n, k0),
-                l.s.m.cmp(c, pred::EQ, n, k1),
-            );
+            let (first, second) = (l.s.m.cmp(c, pred::EQ, n, k0), l.s.m.cmp(c, pred::EQ, n, k1));
             let rest = l.s.m.select(c, second, v, w);
             l.s.m.select(c, first, u, rest)
         };

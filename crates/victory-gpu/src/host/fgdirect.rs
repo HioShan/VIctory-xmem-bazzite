@@ -1,6 +1,6 @@
 //! Frames made by AMD's frame generation, presented by a thread of ours
 //! (`VICTORY_FRAMEGEN=1` with `VICTORY_FRAMEGEN_DIRECT=1`; Claude Opus 5.5,
-//! CGBJ-067). The library's side is [`crate::framegen::direct`]; why and how
+//! CGBJ-067). The library's side is [`crate::hostfg::direct`]; why and how
 //! are there.
 //!
 //! [`Host::present_direct`] runs on the thread that presents the title's
@@ -343,7 +343,7 @@ fn present_thread(chain: Chain, slots: Arc<Vec<Slot>>, shared: Arc<Shared>) {
         }
         let seconds = since.elapsed().as_secs_f64();
         if seconds >= 1.0 {
-            crate::framegen::direct::count_shown(shown, real, made, seconds);
+            crate::hostfg::direct::count_shown(shown, real, made, seconds);
             (since, shown, real, made) = (Instant::now(), 0, 0, 0);
         }
     }
@@ -504,7 +504,7 @@ impl Host {
         copy.reset();
         let textures = &direct.slots[slot];
         let (real, made, made_ui) = (&textures.real, &textures.made, &textures.made_ui);
-        let frame = crate::framegen::direct::take_frame();
+        let frame = crate::hostfg::direct::take_frame();
         let made_one;
         let mut made_ui_ok = true;
         const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
@@ -540,7 +540,7 @@ impl Host {
                         copy.close();
                         return false;
                     }
-                    made_one = crate::framegen::direct::record(list, texture, made, size, frame);
+                    made_one = crate::hostfg::direct::record(list, texture, made, size, frame);
                     let mut mid = vec![
                         transition(real, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
                         transition(made, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
@@ -565,13 +565,13 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )]);
                         if laid.is_ok() {
-                            p.panel.draw(self, copy, made_ui, size, format);
+                            p.panel.draw(self, copy, made_ui, size, size, format);
                         } else {
                             // The made frame without its interface is not shown.
                             made_ui_ok = false;
                         }
                     }
-                    p.panel.draw(self, copy, real, size, format);
+                    p.panel.draw(self, copy, real, size, size, format);
                     let mut post = vec![
                         transition(real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                         transition(made, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -602,12 +602,12 @@ impl Host {
                         list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
                     }
                     // The panel goes on the frame (the made one carries it too).
-                    p.panel.draw(self, copy, real, size, format);
+                    p.panel.draw(self, copy, real, size, size, format);
                     copy.list.ResourceBarrier(&[
                         transition(real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                         transition(made, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     ]);
-                    made_one = crate::framegen::direct::record(&copy.list, real, made, size, frame);
+                    made_one = crate::hostfg::direct::record(&copy.list, real, made, size, frame);
                     copy.list.ResourceBarrier(&[
                         transition(real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
                         transition(made, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -620,7 +620,7 @@ impl Host {
         direct.lists[index].1 = number;
         direct.written[slot] = number;
         if made_one {
-            crate::framegen::direct::generated(frame, number);
+            crate::hostfg::direct::generated(frame, number);
         }
         let now = Instant::now();
         {

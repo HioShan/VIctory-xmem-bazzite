@@ -1235,6 +1235,8 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// Once used as a copy destination, the host allocation carries GPU data.
+    copy_destination: std::sync::atomic::AtomicBool,
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1407,7 +1409,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     // (`VICTORY_PLACED_COPIED`, [`placed_twins`]). It is made whole before
     // it is first copied into (`crate::texture::twin_copy`), so this keeps
     // a whole one.
-    if placed_copied() && crate::texture::host_wrote(this as usize) {
+    if crate::texture::host_wrote(this as usize) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -2338,6 +2340,9 @@ fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
         let Ok(mut made) = r.host.made.try_lock() else {
             continue;
         };
+        if r.host.copy_destination.load(Relaxed) {
+            continue;
+        }
         let inside = made.as_ref().is_some_and(|(host, twin)| {
             twin.is_none() && host.piece.is_some_and(|p| waited.contains(&p.block()))
         });
@@ -2413,7 +2418,7 @@ fn take_idle(
     }
     let (host, _) = {
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if !sole_idle(r, &made, idle_ms) {
+        if r.host.copy_destination.load(Relaxed) || !sole_idle(r, &made, idle_ms) {
             return None;
         }
         let cost = made.as_ref()?.0.bytes;
@@ -2647,8 +2652,12 @@ pub(crate) fn let_go_idle() {
         }
         // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
         // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
-        if pool_move_on() {
-            let waited: Vec<usize> = (0..blocks.len()).filter(|&b| fate[b] == Fate::WaitedOut).collect();
+        if pool_move_on()
+            && (!open || memory.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90))
+        {
+            let waited: Vec<usize> = (0..blocks.len())
+                .filter(|&b| fate[b] == Fate::WaitedOut)
+                .collect();
             if !waited.is_empty() {
                 move_out(&waited, &all);
             }
@@ -2947,6 +2956,34 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// A GPU write needs a whole copy before it records any commands. Once the
+/// GPU owns any mip, growing from title memory would lose written texels.
+#[cfg(windows)]
+pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() || resource(this).desc.dimension == BUFFER {
+        return None;
+    }
+    resource(this)
+        .host
+        .copy_destination
+        .store(true, std::sync::atomic::Ordering::Release);
+    want_level(this, 0);
+    host_copy(this)
+}
+
+/// Translate the title's mip, array slice and plane to the host copy's layout.
+#[cfg(windows)]
+pub(crate) fn host_subresource(this: This, copy: &HostTexture, sub: u32) -> Option<u32> {
+    let d = &resource(this).desc;
+    // A resource with implicit mip levels keeps the original indexing, too.
+    if copy.base == 0 {
+        return Some(sub);
+    }
+    let mips = u32::from(d.mip_levels);
+    let mip = (sub % mips).checked_sub(copy.base)?;
+    Some((sub / mips) * (mips - copy.base) + mip)
+}
+
 #[cfg(windows)]
 pub(crate) fn in_existing_heap(
     v: crate::descriptor::View,
@@ -3222,6 +3259,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            copy_destination: Default::default(),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3674,7 +3712,7 @@ pub(crate) static PLACED_COPIED_IN_TEST: std::sync::atomic::AtomicU8 =
 /// that a copy into a level of that one is a copy into the same level of
 /// this one: the same dimension, width, height and layers, elements or
 /// blocks of the same size, and no more levels. `None` if not.
-fn twin_levels(view: &[u32; 14], written: &[u32; 14]) -> Option<u32> {
+pub(crate) fn twin_levels(view: &[u32; 14], written: &[u32; 14]) -> Option<u32> {
     let block = |f: u32| element(pc_format(f));
     let levels = view[7] >> 16;
     (view[0] == written[0]
@@ -3981,6 +4019,12 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    mod native_triangle {
+        use super::*;
+        include!("resource/native_triangle_test.rs");
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
@@ -5495,16 +5539,20 @@ float4 lit() : SV_Target { return 1.0; }
         // SAFETY: a live texture.
         let d = unsafe { copy.texture.GetDesc() };
         assert_eq!((copy.base, d.Width, d.Height, d.MipLevels), (2, 64, 64, 7));
+        assert_eq!(host_subresource(texture, &copy, 0), None);
+        assert_eq!(host_subresource(texture, &copy, 2), Some(0));
+        assert_eq!(host_subresource(texture, &copy, 8), Some(6));
         want_level(texture, 5);
         assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
-        want_level(texture, 0);
-        let more = host_copy(texture).unwrap();
+        let more = copy_target(texture).unwrap();
         // SAFETY: as above.
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(
             more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed)
         );
+        want_level(texture, 0);
+        assert_eq!(host_copy(texture).unwrap().serial, more.serial);
     }
 
     /// A view's texture takes a copy into the texture under it only where
@@ -5607,7 +5655,7 @@ float4 lit() : SV_Target { return 1.0; }
         // level 0 of the texture under it, with the switch `on` or off: the
         // first 16 bytes of each of its two rows of blocks, and what the
         // copy wrote there.
-        let run = |on: bool| -> (Vec<u8>, Vec<u8>) {
+        let run = |on: bool, late: bool| -> (Vec<u8>, Vec<u8>) {
             PLACED_COPIED_IN_TEST
                 .store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
             // BC7_UNORM, 8x8, two levels: the texture the title copies into.
@@ -5650,12 +5698,15 @@ float4 lit() : SV_Target { return 1.0; }
             // before the copy has it).
             let (at, _) = texture_memory(baked).unwrap();
             let words = [3, 0, 0, 0, 8, 0, 8, (1 << 16) | 1, 99, 1, 0, 0, 0, 0];
-            let placed = texture_at(at as u64, &words).unwrap();
-            let view = placed.this();
-            assert!(host_resource(view).is_some());
+            let make_view = || {
+                let view = texture_at(at as u64, &words).unwrap();
+                assert!(host_resource(view.this()).is_some());
+                view
+            };
+            let placed = (!late).then(make_view);
             assert_eq!(
                 placed_twins(baked).len(),
-                usize::from(on),
+                usize::from(on && !late),
                 "the view is the texture's twin with the switch"
             );
             // The title's copy: a buffer's blocks into level 0.
@@ -5696,15 +5747,20 @@ float4 lit() : SV_Target { return 1.0; }
             slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
             crate::queue::before_sync();
             crate::host::settle_for_fence();
+            let placed = placed.unwrap_or_else(make_view);
+            let view = placed.this();
             assert_eq!(
                 crate::texture::host_wrote(view as usize),
-                on,
+                on && !late,
                 "the view counts as written by the host with the switch"
             );
             // The view's host copy, level 0, read back.
             let back = host.new_list().unwrap();
             crate::list::ensure_state(&back, view, 0x800);
             let texture = host_resource(view).unwrap();
+            if late {
+                crate::texture::upload(&back, view, texture);
+            }
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_READBACK,
                 ..Default::default()
@@ -5780,12 +5836,17 @@ float4 lit() : SV_Target { return 1.0; }
             PLACED_COPIED_IN_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
             (read, wanted)
         };
-        let (with, wanted) = run(true);
+        let (with, wanted) = run(true, false);
         assert_eq!(
             with, wanted,
             "with the switch the copy reaches the view placed before it"
         );
-        let (without, wanted) = run(false);
+        let (late, wanted) = run(true, true);
+        assert_eq!(
+            late, wanted,
+            "the later view gets the GPU-written blocks at first use"
+        );
+        let (without, wanted) = run(false, false);
         assert_ne!(
             without, wanted,
             "without it the view keeps what it had: the copy never reaches it"

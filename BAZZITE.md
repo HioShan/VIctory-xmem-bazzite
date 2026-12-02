@@ -1,7 +1,8 @@
 # xmem on Bazzite with an RX 9070 XT — the `bazzite` branch
 
-This branch is [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (`main` at `37bb30f`) with the changes
-below, used and measured on one PC. **No game files, game data, logs, saves or binaries are included.** Bring your own
+This branch is [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (`main` at `6dbc3e7`, merged in on
+2 December; before that `37bb30f`) with the changes below. Several rows below were upstream PRs we carried and that
+upstream has since merged (#31, #38, #43, #44, #45, #47, #67, #87/#100, #28); upstream's own versions are used for them now. The changes are used and measured on one PC. **No game files, game data, logs, saves or binaries are included.** Bring your own
 dump. License: GPL-3.0-or-later, as upstream; every change keeps its author and names where it came from.
 
 | | |
@@ -23,7 +24,7 @@ Everything new is off by default unless the switch column says "on".
 | Frame generation through AMD's swap chain, fed by the host's FSR serving the title's own upscale | `VICTORY_FRAMEGEN=1` | Port of MrSkelee/VIctory-MrSkele-AMD's `ffx.rs` through our earlier fork; FSR provider 4.1.2, else the newest 3.1 |
 | Pacing switches for that swap chain (none helped under Proton) | `VICTORY_FRAMEGEN_VSYNC`, `_ASYNC`, `_PACING` | Ours |
 | The panel says `FG:ON n` (frames shown a second) instead of a fixed `FG:OFF` | — | Ours |
-| The interface laid out on the 4K stage and scaled: without it Series X's interface is huge at a 1080p output | `VICTORY_LEGACY_UI=1` | v.victory and [zocram4cc/victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) (4 commits) |
+| (Until 2 December) the interface laid out on the 4K stage and scaled: without it Series X's interface is huge at a 1080p output. Since the merge of upstream `6dbc3e7` upstream's own interface plane does this (`VICTORY_UI_PLANE`, on at 1080p) and this route is gone | was `VICTORY_LEGACY_UI=1` | v.victory and [zocram4cc/victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) (4 commits) |
 | The title's two deliberate stores to address 0 (hang handler of a cross-queue wait, heartbeat watchdog) made no-ops: under Wine a slow frame or a stall in the menus ended the game there | on; `VICTORY_TITLE_WATCHDOG=1` keeps them | zocram4cc `932517f`, `2cc75b4` |
 | What a GPU copy wrote into a texture is kept from an upload of title memory asked for by a list recorded before it but submitted after it, per level: no more garbage ("confetti") on baked decorations (faces, necks, shirts, prints) | on; `VICTORY_KEEP_GPU_WRITTEN=0` for the old way | upstream PR [#47](https://github.com/lobomfz/VIctory-xmem/pull/47), Unverifiedd; authorship kept |
 | Small textures written only through unordered access (the terrain's virtual-texture page table among them) get their host copy when a view of them is written into a view heap, not on a first use that may never come | on, up to 1024 KiB; `VICTORY_UNORDERED_NOW_KB=0` for the old way | SlaktarnVI `1afad58b7` |
@@ -47,6 +48,9 @@ Everything new is off by default unless the switch column says "on".
 | Flicker fixes: every shader-visible heap flips its uploaded slots; a flip is not dropped when our own unmaking cleared the slot meanwhile; an integer view is never kept shown for a float one (or the reverse), nor a render target across a switch to or from a placed texture. **Off by default**: in play (ray tracing off) the bushes in one place stopped flickering with them, but elsewhere the shadows of everything (bushes, palms, all of it) flickered; with them off they did not | `VICTORY_ANTI_FLICKER=1` | Slaktarn700/SlaktarnVI `dd0bd32` (ported) |
 | The alpha of the gray stand-in shown while a texture uploads | `VICTORY_NEUTRAL_ALPHA` (default 128; 0 hides what waits, as YuKongA `8cd5555` does, but here it made the shadows of bushes flicker hard: waiting foliage left the shadow map; 255 is SlaktarnVI's gray card) | ours |
 | **Range guard** for the long-session hang ([#57](https://github.com/lobomfz/VIctory-xmem/issues/57)): a thread of ours copies the title's range allocator nodes every 100 ms (`ReadProcessMemory`, read only, without the title's lock) and checks both of its doubly linked, 0xffff-ended lists: every link named back, no closed loop. Damage seen three reads in a row is logged once with the damaged nodes, their bytes in the last whole read and every node changed since, so the next hang shows whether the list links went wrong (a race) or other bytes landed there (a stray write). Allocator of this title build: node array `[+0x908f020]`, count `[+0x908f01c]` (5603 here), free-slot search start `[+0x908f02e]` (0xaf0); 20-byte nodes `u16 prev, next, prev2, next2, u32 start, size`. No cost seen in play | `VICTORY_RANGE_GUARD=1` | ours |
+| Our AMD frame generation on the host is the module `hostfg` (upstream brought its own `framegen`, `VICTORY_FIDELITYFX_FRAMEGEN`, which presents through AMD's proxy swap chain): the presenter makes ours when asked, else upstream's proxy, else the window's own. `VICTORY_FFX_HOST` and `VICTORY_FRAMEGEN` load the PC FidelityFX as upstream's `VICTORY_FSR_HOST` does | as before | ours (merge of 2 December) |
+| Opus packets decode on a worker of the connection, off the title's thread (about 30% of a game thread before) | on; `VICTORY_APU_ASYNC=0` for the old way | upstream PR [#155](https://github.com/lobomfz/VIctory-xmem/pull/155), Arvi23; authorship kept |
+| **#47's guard on by default again**: upstream's #83 made `VICTORY_KEEP_GPU_WRITTEN` opt-in. On this PC the merged build then made the shadows of vegetation flicker (ray tracing off); with it on they did not. `VICTORY_CARD_PULL=0` and `VICTORY_CARD_POOL=0` changed nothing there | on; `VICTORY_KEEP_GPU_WRITTEN=0` for upstream's default | ours (2 December) |
 | Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
 
 ## Measured
@@ -71,9 +75,10 @@ Long play sessions, with frames a second over time, memory and what was seen:
 ## Settings we play with
 
 ```sh
-./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_LEGACY_UI=1 VICTORY_UPSCALER=7 VICTORY_FFX_SCALE=0.75 \
-  VICTORY_FFX_HOST=1 VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1 VICTORY_PAGES=0 VICTORY_FULLSCREEN=1 \
-  VICTORY_BVH_BUILDER=0 VICTORY_MODS=1
+./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UPSCALER=7 VICTORY_FFX_SCALE=0.75 VICTORY_FSR_HOST=1 \
+  VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1 VICTORY_PAGES=0 VICTORY_FULLSCREEN=1 VICTORY_BVH_BUILDER=0 \
+  VICTORY_MODS=1 VICTORY_NEUTRAL_ALPHA=128 VICTORY_RANGE_GUARD=1 VICTORY_KEEP_GPU_WRITTEN=1
+# more FPS for less distance: VICTORY_LOD_SCALE=0.6 (upstream #133)
 ```
 
 Since 1 December without `VICTORY_POOL_MOVE` and with `VICTORY_PAGES=0`: with both moves on, the shadows on bushes
