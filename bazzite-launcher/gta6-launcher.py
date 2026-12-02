@@ -61,6 +61,9 @@ T = {
         "s_last": "Последняя игра", "s_end": "Чем закончилась", "s_fps": "FPS в мире: в среднем {f} (от {a} до {b})",
         "s_shown": ", с генерацией кадров на экране ~{n}", "s_log": "Лог", "s_build": "Сборка",
         "result": "Итог", "close": "Enter — закрыть это окно",
+        "variant": "Сборка", "variant_main": "Основная", "variant_test": "Тестовая (эксперименты)",
+        "variant_sub": "Тестовая — своя копия сборки, кэша и сейвов; что в ней пробуем — в play-xmem-test.sh",
+        "test_badge": "ТЕСТ",
     },
     "en": {
         "subtitle": "xmem · Bazzite", "build": "Build {b}", "last": "Last game", "none": "No games yet",
@@ -91,6 +94,9 @@ T = {
         "s_last": "Last game", "s_end": "How it ended", "s_fps": "FPS in the world: median {f} ({a} to {b})",
         "s_shown": ", ~{n} shown with frame generation", "s_log": "Log", "s_build": "Build",
         "result": "Result", "close": "Enter closes this window",
+        "variant": "Build", "variant_main": "Main", "variant_test": "Test (experiments)",
+        "variant_sub": "Test: its own copy of the build, cache and saves; what it tries is in play-xmem-test.sh",
+        "test_badge": "TEST",
     },
 }
 
@@ -159,7 +165,8 @@ def game_dir() -> Path | None:
 def build_id() -> str:
     if KIND == "bench":
         try:
-            for line in (ROOT / "amd-payloads" / "xmem" / "provenance.txt").read_text().splitlines():
+            payload = "xmemtest" if VARIANT["test"] else "xmem"
+            for line in (ROOT / "amd-payloads" / payload / "provenance.txt").read_text().splitlines():
                 if line.startswith("source_revision="):
                     return line.split("=", 1)[1].split()[0]
         except OSError:
@@ -175,6 +182,14 @@ def game_running() -> bool:
     return subprocess.run(["pgrep", "-f", "[v]ictory.exe run"], capture_output=True).returncode == 0
 
 
+def has_test() -> bool:
+    """A test variant beside the main one (the author's bench: play-xmem-test.sh and its own payload)."""
+    return KIND == "bench" and (ROOT / "play-xmem-test.sh").exists()
+
+
+VARIANT = {"test": False}
+
+
 # ---------------------------------------------------------------- the last game
 
 def last_game() -> dict:
@@ -182,11 +197,13 @@ def last_game() -> dict:
     if KIND == "bench":
         runs = ROOT / "runs"
 
+        script, profile = ("play-xmem-test.sh", "xmemtest") if VARIANT["test"] else ("play-xmem.sh", "xmem")
+
         def played(d: Path) -> bool:
             s = d / "settings.txt"
-            return s.exists() and "(play-xmem.sh)" in s.read_text(errors="replace")
+            return s.exists() and f"({script})" in s.read_text(errors="replace")
 
-        games = sorted((d for d in runs.glob("2*-game-amd-xmem-*")
+        games = sorted((d for d in runs.glob(f"2*-game-amd-{profile}-*")
                         if d.is_dir() and (d / "run.log").exists() and played(d)), key=lambda d: d.name)
         if not games:
             return {"kind": "none", "logs": str(runs)}
@@ -323,7 +340,8 @@ def command(cfg: dict) -> list[str]:
         if not cfg.get("guard", True):
             opts.append("noguard")
         # play-xmem.sh takes VICTORY_X=value itself (console fixed to Series X there).
-        return [str(ROOT / "play-xmem.sh"), *opts, *[s for s in settings if s.startswith("VICTORY_")], *extra]
+        script = "play-xmem-test.sh" if VARIANT["test"] and has_test() else "play-xmem.sh"
+        return [str(ROOT / script), *opts, *[s for s in settings if s.startswith("VICTORY_")], *extra]
     args = []
     args.append("VICTORY_MODS=1" if sw["trainer"] else "VICTORY_MODS=0")
     args += (["VICTORY_FRAMEGEN=1", "VICTORY_FRAMEGEN_DIRECT=1", "VICTORY_FSR_HOST=1"] if sw["fg"] else ["VICTORY_FRAMEGEN=0"])
@@ -375,6 +393,7 @@ def window_main(selftest: bool) -> int:
             super().__init__(application_id="local.gta6.launcher", flags=Gio.ApplicationFlags.NON_UNIQUE)
             self.cfg = load_config()
             self.cfg.setdefault("lang", default_lang())
+            VARIANT["test"] = bool(self.cfg.get("variant", 0)) and has_test()
 
         @property
         def t(self) -> dict:
@@ -449,7 +468,8 @@ def window_main(selftest: bool) -> int:
                 hero.append(Gtk.Image(icon_name="applications-games-symbolic", pixel_size=72))
             titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, spacing=4)
             titles.append(Gtk.Label(label="GTA VI", xalign=0, css_classes=["hero-title"]))
-            titles.append(Gtk.Label(label=t["build"].format(b=build_id()), xalign=0, css_classes=["hero-sub"]))
+            sub = t["build"].format(b=build_id()) + (f"  ·  {t['test_badge']}" if VARIANT["test"] else "")
+            titles.append(Gtk.Label(label=sub, xalign=0, css_classes=["hero-sub", "warning"] if VARIANT["test"] else ["hero-sub"]))
             hero.append(titles)
             g = Adw.PreferencesGroup()
             g.add(hero)
@@ -473,6 +493,12 @@ def window_main(selftest: bool) -> int:
 
             # Switches.
             g = Adw.PreferencesGroup(title=t["options"], description=t["options_desc"])
+            if has_test():
+                row = Adw.ComboRow(title=t["variant"], subtitle=t["variant_sub"],
+                                   model=Gtk.StringList.new([t["variant_main"], t["variant_test"]]))
+                row.set_selected(1 if VARIANT["test"] else 0)
+                row.connect("notify::selected", self.on_variant)
+                g.add(row)
             for key, default in SWITCHES:
                 row = Adw.SwitchRow(title=t[key], subtitle=t[f"{key}_sub"])
                 row.set_active(bool(self.cfg.get(key, default)))
@@ -566,6 +592,14 @@ def window_main(selftest: bool) -> int:
                 save_config(self.cfg)
                 GLib.idle_add(lambda: (self.build(), False)[1])
 
+        def on_variant(self, row, _param):
+            test = row.get_selected() == 1
+            if test != VARIANT["test"]:
+                VARIANT["test"] = test
+                self.cfg["variant"] = int(test)
+                save_config(self.cfg)
+                GLib.idle_add(lambda: (self.build(), False)[1])
+
         def on_switch(self, row, _param, key):
             self.cfg[key] = row.get_active()
             save_config(self.cfg)
@@ -634,6 +668,7 @@ if __name__ == "__main__":
     argv = sys.argv[1:]
     lang = argv[argv.index("--lang") + 1] if "--lang" in argv and argv.index("--lang") + 1 < len(argv) else None
     lang = lang if lang in T else load_config().get("lang", default_lang())
+    VARIANT["test"] = bool(load_config().get("variant", 0)) and has_test()
     if "--summary" in argv:
         print(summary_text(lang))
         sys.exit(0)
