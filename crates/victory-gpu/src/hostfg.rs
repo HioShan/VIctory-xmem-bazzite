@@ -475,8 +475,10 @@ pub fn prepare(
     if PREPARED.swap(frame + 1, Ordering::AcqRel) == frame + 1 {
         return;
     }
-    if direct::ACTIVE.load(Ordering::Acquire) {
-        direct::gate(frame);
+    // (CGBJ-094) The pair before last has not landed: no preparation over
+    // the library's resources this frame (its pair is not made either).
+    if direct::ACTIVE.load(Ordering::Acquire) && !direct::gate(frame) {
+        return;
     }
     let Some(api) = api() else { return };
     let fg = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());

@@ -111,15 +111,29 @@ pub(crate) fn generated(frame: u64, number: u64) {
 /// wrote over what the card was still to read (30.11 23:17 and 23:20: the
 /// card read address 0, device removed, twice on the stairs to the car,
 /// never without frame generation).
-pub(crate) fn gate(frame: u64) {
+/// (CGBJ-094) Whether the library's work of two frames before has landed, so
+/// its resources can be written again; waits up to 2 s for it. False when it
+/// has not landed (or the device is lost): the pair is not made, and the real
+/// frame is shown alone. Before, the wait came back after 2 s either way and
+/// the new pair was recorded over resources the card might still read.
+pub(crate) fn gate(frame: u64) -> bool {
     if frame < 2 {
-        return;
+        return true;
     }
     let want = frame - 2;
     let (tagged, number) = GENERATED.lock().unwrap_or_else(|e| e.into_inner())[(want % 4) as usize];
-    if tagged == want {
-        crate::host::wait_submission(number);
+    if tagged != want {
+        return true;
     }
+    let landed = crate::host::wait_submission_within(number, 2000);
+    if !landed {
+        static SKIPPED: AtomicU64 = AtomicU64::new(0);
+        let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(frame, skipped = n, "frame generation (direct): the pair before last has not landed; this pair is not made");
+        }
+    }
+    landed
 }
 
 /// The frame about to be handed over: its identifier (the one the title's
@@ -146,7 +160,9 @@ pub(crate) fn record(
     if CONTEXT.load(Ordering::Acquire).is_null() {
         return false;
     }
-    gate(frame);
+    if !gate(frame) {
+        return false;
+    }
     // One call into the library at a time: the title's thread records the
     // preparation (under this lock, `super::prepare`) while this one records
     // the generation; AMD's context is not to be called from two threads at

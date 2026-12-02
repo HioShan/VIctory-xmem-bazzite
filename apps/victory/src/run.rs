@@ -347,6 +347,15 @@ pub fn run(
             }
         };
     }
+    // The title's range allocator race (VICTORY_ALLOC_LOCK, on unless 0;
+    // xmem #142): +0xbc0380 under the allocator's lock, is_free_node fixed.
+    // (Claude Opus 5.5, CGBJ-094.)
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::alloc_race::apply(image.base(), size) };
+    }
     // The title's LOD and culling settings (VICTORY_LOD_SCALE,
     // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
     #[cfg(windows)]

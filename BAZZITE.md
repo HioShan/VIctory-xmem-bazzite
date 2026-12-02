@@ -58,6 +58,11 @@ Everything new is off by default unless the switch column says "on".
 | Pages our copies read kept off the card for a while | `VICTORY_PAGES_CPU_QUIET=75` | upstream PR [#126](https://github.com/lobomfz/VIctory-xmem/pull/126), AndreRese |
 | Waits for scopes that only read flush nothing | `VICTORY_SMART_BARRIERS=1` | zocram4cc/victory-linux-perf `c55765e` (GPL-3.0) |
 | **Range guard mends the hang**: it also checks the allocator's second ring (`next2` from `[+0x908f032]` back to the sentinel `[+0x908f030]`, the walk at `+0x2626977`), and with `=heal`, once the same damage held 2 s and no frame began for 3 s, closes the ring on the sentinel (and cuts a first-list loop with 0xffff), word by word only where the word still holds what was read | `VICTORY_RANGE_GUARD=heal` | ours |
+| **The long-session hang fixed where it starts** ([#142](https://github.com/lobomfz/VIctory-xmem/issues/142)): the title's `+0xbc0380` (its only caller is `+0x82cd41`) checks a slot's sizes without the range allocator's lock and then frees and allocates its ranges. Two workers in it for the same slot both allocate, and the second overwrites the first's live node. The `call` now goes to a stub that holds the allocator's own lock (`[+0x76b8e70]`, recursive) across the whole function. Also, `is_free_node` (`+0xad52d0`) took `0xffff` for a free node (the crash at `+0xad533c`); its `je` at `+0xad52e2` becomes `jbe`. Both sites are compared byte for byte first and left alone if they differ | on; `VICTORY_ALLOC_LOCK=0` for the old way | after Lightje's analysis and fix in #142 (their capture found the race); code written for this branch (`crates/victory-loader/src/alloc_race.rs`) |
+| Window glass: no dark stripes every other frame (the light-grid dither read the lane number of 64-lane waves); no grey drips (the dirt opacity held at a constant, 0.4 keeps the panes' brightness) | `VICTORY_GLASS_DITHER_OFF=1`, `VICTORY_GLASS_DIRT_OPACITY=0.4` (shader cache key) | upstream PRs [#193](https://github.com/lobomfz/VIctory-xmem/pull/193), [#194](https://github.com/lobomfz/VIctory-xmem/pull/194), kyle41313; authorship kept |
+| A per-pixel kill continues as a helper lane (glass speckle). **Not used here**: with it the shadows of bushes, palms and everything else flickered; without it at once they did not | `VICTORY_KILL_CONTINUE=1` | upstream PR [#195](https://github.com/lobomfz/VIctory-xmem/pull/195), kyle41313; authorship kept |
+| #165 follow-up: the early yield of cold pages is opt-in, pages the card has seen are skipped, and the GTT room is checked first | `VICTORY_PAGE_YIELD_PCT` | upstream PR [#165](https://github.com/lobomfz/VIctory-xmem/pull/165), eirik200 |
+| Our frame generation makes a frame only once the frame before last has landed on the card (a checked wait of up to 2 s; a pair that does not land is skipped and counted in the log), so AMD's context never reads resources still being written | on with `VICTORY_FRAMEGEN_DIRECT=1` | ours, after a review by Codex |
 | Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
 
 ## Measured
@@ -85,8 +90,11 @@ Long play sessions, with frames a second over time, memory and what was seen:
 ./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UPSCALER=7 VICTORY_FSR_HOST=1 VICTORY_FFX_SCALE=0.67 \
   VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1 VICTORY_FULLSCREEN=1 VICTORY_BVH_BUILDER=0 VICTORY_MODS=1 \
   VICTORY_KEEP_GPU_WRITTEN=1 VICTORY_CARD_PULL=auto VICTORY_CARD_POOL=1 VICTORY_LOD_SCALE=0.7 VICTORY_SMART_BARRIERS=1 \
-  VICTORY_PAGES=wc VICTORY_PAGES_CPU_QUIET=75 VICTORY_PAGE_ADAPTIVE=1 VICTORY_NEUTRAL_ALPHA=128 VICTORY_RANGE_GUARD=heal
+  VICTORY_PAGES=wc VICTORY_PAGES_CPU_QUIET=75 VICTORY_PAGE_ADAPTIVE=1 VICTORY_NEUTRAL_ALPHA=128 VICTORY_RANGE_GUARD=heal \
+  VICTORY_GLASS_DITHER_OFF=1 VICTORY_GLASS_DIRT_OPACITY=0.4
 ```
+
+The range allocator fix (`VICTORY_ALLOC_LOCK`) is on without a setting.
 
 Since 1 December without `VICTORY_POOL_MOVE` and with `VICTORY_PAGES=0`: with both moves on, the shadows on bushes
 and hedges jumped from frame to frame (ray tracing off); with both off they stay, frame generation on or off. Which of
@@ -127,9 +135,10 @@ from the SDK's `signedbin`), not included here.
   20 s the title's own watchdog stopped the game (`int3` at `+0x2215c40`). Upstream issue
   [#57](https://github.com/lobomfz/VIctory-xmem/issues/57) shows the same watchdog on an RX 6800 XT after 10-24
   minutes; others have since seen it on RDNA 3 and RDNA 4, ray tracing on and off, and one report has it far more
-  often in `diagnostics` builds (ours is a release build). `VICTORY_PAGES=0` did not prevent it here. What corrupts the
-  list is not known. The allocator it spins in sits in title memory the card may write (protection `0x22004`), which
-  with xmem the card reaches directly; `VICTORY_RANGE_GUARD=1` (above) is there to catch the damage when it happens.
+  often in `diagnostics` builds (ours is a release build). On 2 December it came back after 2 h 11 min, in the
+  second list (`+0x2626977`). Since then Lightje found the cause in [#142](https://github.com/lobomfz/VIctory-xmem/issues/142):
+  a race in the title's own code, not a stray write. `VICTORY_ALLOC_LOCK` (above, on) closes it; it has run in short
+  games here so far, not yet in one of hours. The range guard stays on to catch anything left.
 - **Ray tracing** with the hardware node test: the shadows of palm trees appeared and vanished from frame to frame.
   The #43 barrier above is the first candidate; not tried in play yet. Off for now.
 - **Series S** with xmem: the world stays black on this PC (only the interface shows).
@@ -139,5 +148,6 @@ from the SDK's `signedbin`), not included here.
 
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors; [xmem](https://github.com/lobomfz/VIctory-xmem)
 by lobomfz and its contributors; zeex64 (ReVIctory), PedroRBC, Unverifiedd, HeroOfOlympus, SlaktarnVI, psychonaut0, BrayanOfficiel, luniiya, YuKongA, LloydNicholson, trustno1-coder, oakboat (gta6master), zocram4cc, v.victory, claude-enjoyer-6205,
-MrSkelee, edsuuu, Jenslee Dsouza, k-qno1, Austin, ramc1312. Code in this branch was written with Claude (Anthropic) and
+MrSkelee, edsuuu, Jenslee Dsouza, k-qno1, Austin, ramc1312, eirik200, EdouardSence, victorizando-byte, AndreRese, Arvi23,
+Lightje, kyle41313. Code in this branch was written with Claude (Anthropic) and
 reviewed with Codex (OpenAI).

@@ -788,6 +788,35 @@ pub(crate) fn wait_submission_ok(number: u64) -> bool {
     }
 }
 
+/// Waits up to `ms` for submission `number` to land; true only if the fence
+/// says so afterwards (a lost device's `u64::MAX` is not "landed"). For the
+/// direct frame generation's gate (Claude Opus 5.5, CGBJ-094, after Codex's
+/// review of 02.12: the gate used [`wait_submission`], which comes back after
+/// 2 s whether or not the fence got there).
+pub(crate) fn wait_submission_within(number: u64, ms: u32) -> bool {
+    let Some(host) = host() else { return false };
+    if number == 0 {
+        return true;
+    }
+    // SAFETY: the host's fence; an event of our own, closed after.
+    unsafe {
+        let done = host.fence.GetCompletedValue();
+        if done == u64::MAX {
+            return false;
+        }
+        if done >= number {
+            return true;
+        }
+        let Ok(event) = CreateEventW(None, false, false, None) else { return false };
+        if host.fence.SetEventOnCompletion(number, event).is_ok() {
+            WaitForSingleObject(event, ms);
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        let done = host.fence.GetCompletedValue();
+        done != u64::MAX && done >= number
+    }
+}
+
 pub(crate) fn wait_submission(number: u64) {
     let Some(host) = host() else { return };
     if number == 0 {

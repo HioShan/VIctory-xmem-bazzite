@@ -21,6 +21,9 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+// Claude Opus 5.5, CGBJ-094: the title's range allocator race (xmem #142).
+#[cfg(windows)]
+pub mod alloc_race;
 #[cfg(windows)]
 mod console_insn;
 mod crash;

@@ -12,6 +12,9 @@
 # VICTORY_X=value settings, the game folder). Everything is kept in ~/.config/gta6-launcher.json. The game runs in a
 # terminal (Konsole, GNOME Console/Terminal or xterm), which prints the summary when it ends.
 #
+# The look: three pictures in launcher-assets/ beside this file (a coast at dusk, graphite grain, smoked glass; made for
+# this launcher, nothing from the game). Without them the window is plain libadwaita.
+#
 # Command line: --summary (the last game as text, in --lang ru|en), --json, --selftest (build the window, show nothing).
 # Exit code 3: no GTK 4 / libadwaita.
 import json
@@ -392,6 +395,38 @@ def window_main(selftest: bool) -> int:
     .play:hover { background-image: linear-gradient(120deg, #ff5a9d, #ff9157); }
     .play:disabled { background-image: none; background-color: alpha(white, 0.08); color: alpha(white, 0.4); box-shadow: none; }
     """
+    # (Claude Opus 5.5, CGBJ-094.) The pictures in launcher-assets/ beside this file (made for this launcher, not taken
+    # from the game): a coast at dusk behind the whole window, fixed while the page scrolls, with the sky behind the
+    # title, the shore and palms showing through the space under it and the dark water under the controls; graphite
+    # grain under the lists and smoked glass under the last game. Without them, or with GTA6_LAUNCHER_PLAIN=1, the
+    # window keeps the plain libadwaita look.
+    pics = {key: HERE / "launcher-assets" / name for key, name in
+            (("@BG@", "coastal-dusk.jpg"), ("@GRAIN@", "graphite.png"), ("@GLASS@", "smoked-glass.png"))}
+    art = all(p.is_file() for p in pics.values()) and os.environ.get("GTA6_LAUNCHER_PLAIN") != "1"
+    if art:
+        extra = """
+    window.art { background-color: #05070d;
+        background-image: linear-gradient(to bottom, alpha(#05070d, 0.3), alpha(#05070d, 0) 140px, alpha(#05070d, 0) 440px,
+                                          alpha(#05070d, 0.6) 620px, #05070d 790px), url("@BG@");
+        background-repeat: no-repeat, no-repeat; background-size: 100% 100%, 700px auto; background-position: 0 0, right -250px; }
+    window.art headerbar { background-image: linear-gradient(alpha(#05070d, 0.7), alpha(#05070d, 0.35)); box-shadow: none; }
+    window.art toolbarview, window.art preferencespage, window.art scrolledwindow, window.art viewport,
+    window.art clamp { background: none; }
+    window.art list.boxed-list { background-color: transparent; background-image: url("@GRAIN@"); background-size: 320px 320px;
+        background-repeat: repeat; border: 1px solid alpha(white, 0.07); box-shadow: 0 6px 22px alpha(black, 0.4); }
+    window.art list.boxed-list > row { background-color: transparent; }
+    window.art list.boxed-list > row:hover { background-color: alpha(white, 0.045); }
+    window.art .glass { background-image: url("@GLASS@"); background-size: 420px 420px; border-radius: 16px;
+        border: 1px solid alpha(#b4c0ff, 0.16); box-shadow: 0 8px 28px alpha(black, 0.5), inset 0 1px alpha(white, 0.06); }
+    window.art .hero { padding-bottom: 170px; }
+    window.art .hero-title { text-shadow: 0 2px 14px alpha(black, 0.75); }
+    window.art .hero-sub { opacity: 0.85; text-shadow: 0 1px 8px alpha(black, 0.85); }
+    window.art .heading, window.art .dim-label { text-shadow: 0 1px 6px alpha(black, 0.8); }
+    window.art banner > revealer > widget { background-color: alpha(#ff7a3d, 0.22); }
+    """
+        for key, path in pics.items():
+            extra = extra.replace(key, path.as_uri())
+        css += extra.encode()
 
     class Launcher(Adw.Application):
         def __init__(self):
@@ -406,11 +441,14 @@ def window_main(selftest: bool) -> int:
 
         def do_activate(self):
             provider = Gtk.CssProvider()
+            provider.connect("parsing-error", lambda _p, _s, e: print(f"css: {e.message}", file=sys.stderr))
             provider.load_from_data(css)
             Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
                                                       Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
             self.win = Adw.ApplicationWindow(application=self, title="GTA VI", default_width=600, default_height=920)
+            if art:
+                self.win.add_css_class("art")
             self.build()
             GLib.timeout_add_seconds(3, self.refresh_running)
             if selftest:
@@ -557,7 +595,7 @@ def window_main(selftest: bool) -> int:
 
         def last_card(self):
             t, info = self.t, self.info
-            card = Gtk.Box(spacing=20, css_classes=["card", "card-pad"])
+            card = Gtk.Box(spacing=20, css_classes=["glass" if art else "card", "card-pad"])
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
             box.append(Gtk.Label(label=str(info["fps"]) if info.get("fps") else "—", css_classes=["fps-big"]))
             box.append(Gtk.Label(label=t["fps_world"], css_classes=["fps-unit"]))

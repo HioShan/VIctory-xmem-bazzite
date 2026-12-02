@@ -22,6 +22,9 @@ What the window has:
   also a field for your own `VICTORY_X=value` settings and a folder picker for `GAME` in `run.conf`.
 - **Logs.** Opens the last game's log or the `local/run/` folder.
 - **Language.** RU and EN in the header bar. The first start follows `LANG`.
+- **Look.** A coast at dusk behind the window, graphite under the lists, smoked glass under the last game: the three
+  pictures in `launcher-assets/` (about 320 KB, made for this launcher, nothing from the game). Without that folder, or
+  with `GTA6_LAUNCHER_PLAIN=1`, the window is plain libadwaita.
 
 Settings are kept in `~/.config/gta6-launcher.json`.
 
@@ -55,6 +58,9 @@ libadwaita не старше 1.7. В Bazzite и Fedora KDE/GNOME всё это �
   своих настроек `VICTORY_X=значение` и выбор папки с игрой (`GAME` в `run.conf`).
 - **Логи.** Открывает лог последней игры или папку `local/run/`.
 - **Язык.** RU и EN в шапке. При первом запуске выбирается по `LANG`.
+- **Оформление.** Побережье в сумерках за окном, графит под списками, дымчатое стекло под последней игрой: три
+  картинки в `launcher-assets/` (около 320 КБ, сделаны для лаунчера, из игры ничего нет). Без этой папки или с
+  `GTA6_LAUNCHER_PLAIN=1` окно выглядит как обычное libadwaita.
 
 Настройки хранятся в `~/.config/gta6-launcher.json`.
 
