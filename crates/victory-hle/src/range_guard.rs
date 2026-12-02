@@ -26,7 +26,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// The node array's pointer, the node count and the free-slot search start, as
@@ -35,6 +35,11 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 const ARRAY: usize = 0x908f020;
 const COUNT: usize = 0x908f01c;
 const FIRST: usize = 0x908f02e;
+/// The second list's ring: its sentinel node (the walk at `+0x2626967` stops
+/// when `next2` comes back to it) and the node whose `next2` the walk starts
+/// from (`+0x2626935`).
+const SENTINEL: usize = 0x908f030;
+const HEAD: usize = 0x908f032;
 const NODE: usize = 20;
 const NONE: u16 = 0xffff;
 /// The title image this build of the guard was read from has at least this
@@ -65,6 +70,15 @@ fn read_u32(at: usize) -> Option<u32> {
 fn read_u16(at: usize) -> Option<u16> {
     let mut b = [0u8; 2];
     read(at, &mut b).then(|| u16::from_le_bytes(b))
+}
+
+/// Writes `value` at `at` in this process; true if it was written.
+fn write_u16(at: usize, value: u16) -> bool {
+    let bytes = value.to_le_bytes();
+    let mut done = 0usize;
+    // SAFETY: the kernel checks the target; the source is two bytes of ours.
+    let ok = unsafe { WriteProcessMemory(GetCurrentProcess(), at as *const _, bytes.as_ptr().cast(), 2, &mut done) };
+    ok != 0 && done == 2
 }
 
 fn word(nodes: &[u8], index: usize, field: usize) -> u16 {
@@ -126,6 +140,86 @@ fn damaged(nodes: &[u8], first: usize) -> Vec<usize> {
     bad
 }
 
+/// Where the second list's ring breaks, the hang at `+0x2626967..+0x2626981`
+/// (CGBJ-093, 132 minutes in): the title walks `next2` from `head`'s
+/// successor until it comes back to `sentinel`. `Some(node)`: the walk never
+/// comes back, and `node` is the last one before it goes wrong (its `next2`
+/// names a node already walked, or no node of the array). `None`: whole.
+fn ring_break(nodes: &[u8], head: usize, sentinel: usize) -> Option<usize> {
+    let count = nodes.len() / NODE;
+    if head >= count || sentinel >= count {
+        return None;
+    }
+    let mut seen = vec![false; count];
+    let mut last = head;
+    let mut at = usize::from(word(nodes, head, 6));
+    loop {
+        if at == sentinel {
+            return None;
+        }
+        if at >= count || seen[at] {
+            return Some(last);
+        }
+        seen[at] = true;
+        last = at;
+        at = usize::from(word(nodes, at, 6));
+    }
+}
+
+/// The nodes whose `next` closes a loop [`damaged`] finds: the walk's last node
+/// before it comes back. Setting their `next` to 0xffff ends the walk there.
+fn loop_cuts(nodes: &[u8], first: usize) -> Vec<usize> {
+    let count = nodes.len() / NODE;
+    let low = first.min(count);
+    let mut state = vec![0u8; low];
+    let mut cuts = Vec::new();
+    for start in 0..low {
+        if state[start] != 0 {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut at = start;
+        while at < low && state[at] != 2 {
+            if state[at] == 1 {
+                if let Some(&last) = path.last() {
+                    cuts.push(last);
+                }
+                break;
+            }
+            state[at] = 1;
+            path.push(at);
+            let next = word(nodes, at, 2);
+            if next == NONE {
+                break;
+            }
+            at = usize::from(next);
+        }
+        for &n in &path {
+            state[n] = 2;
+        }
+    }
+    cuts
+}
+
+/// Mends what [`damaged`] and [`ring_break`] found in a copy of the node
+/// array (the same writes the guard makes in title memory when it heals): a loop's last
+/// node gets `next` 0xffff; the ring's last node gets `next2` = `sentinel` and
+/// the sentinel `prev2` = that node. Returns the (offset, value) writes.
+fn mend(nodes: &mut [u8], first: usize, ring: Option<(usize, usize)>) -> Vec<(usize, u16)> {
+    let mut writes = Vec::new();
+    for cut in loop_cuts(nodes, first) {
+        writes.push((cut * NODE + 2, NONE));
+    }
+    if let Some((last, sentinel)) = ring {
+        writes.push((last * NODE + 6, sentinel as u16));
+        writes.push((sentinel * NODE + 4, last as u16));
+    }
+    for &(at, value) in &writes {
+        nodes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    writes
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
 }
@@ -151,31 +245,49 @@ fn fields(nodes: &[u8], i: usize) -> String {
 /// Starts the guard if `VICTORY_RANGE_GUARD=1`; `base` and `size` are the
 /// title image's.
 pub fn start(base: usize, size: usize) {
-    if std::env::var_os("VICTORY_RANGE_GUARD").is_none_or(|v| v != "1") {
-        return;
-    }
+    let heal = match std::env::var("VICTORY_RANGE_GUARD").as_deref() {
+        Ok("1") => false,
+        Ok("heal") => true,
+        _ => return,
+    };
     if size < IMAGE_AT_LEAST {
         tracing::warn!(size, "range guard: another title image than the one it was read from; off");
         return;
     }
-    let _ = std::thread::Builder::new().name("victory-range-guard".into()).spawn(move || guard(base));
-    tracing::info!("range guard: on (VICTORY_RANGE_GUARD=1), every 100 ms, read only");
+    let _ = std::thread::Builder::new().name("victory-range-guard".into()).spawn(move || guard(base, heal));
+    tracing::info!(
+        heal,
+        "range guard: on (VICTORY_RANGE_GUARD=1, or =heal to mend a loop once frames have stood for 3 s), every 100 ms"
+    );
 }
 
-fn guard(base: usize) {
+fn guard(base: usize, heal: bool) {
     let started = Instant::now();
     let mut good: Option<Vec<u8>> = None;
     let mut good_at = started;
     let mut told_consistent = false;
-    let mut seen: Option<(Vec<usize>, Vec<u8>, u32)> = None;
+    // The second list's ring is checked once its first read is whole (the
+    // layout read from the code holds); else it is left alone.
+    let mut ring_known: Option<bool> = None;
+    let mut seen: Option<(Vec<usize>, Option<usize>, Vec<u8>, u32)> = None;
     let mut reported = false;
     let mut checks = 0u64;
+    let mut heals = 0u32;
     let mut last_summary = started;
+    let (mut frame_seen, mut frame_since) = (crate::frames_begun(), Instant::now());
     loop {
         std::thread::sleep(Duration::from_millis(100));
-        let (Some(array), Some(count), Some(first)) =
-            (read_u64(base + ARRAY), read_u32(base + COUNT), read_u16(base + FIRST))
-        else {
+        let frame = crate::frames_begun();
+        if frame != frame_seen {
+            (frame_seen, frame_since) = (frame, Instant::now());
+        }
+        let (Some(array), Some(count), Some(first), Some(sentinel), Some(head)) = (
+            read_u64(base + ARRAY),
+            read_u32(base + COUNT),
+            read_u16(base + FIRST),
+            read_u16(base + SENTINEL),
+            read_u16(base + HEAD),
+        ) else {
             continue;
         };
         let count = count as usize;
@@ -187,8 +299,21 @@ fn guard(base: usize) {
             continue;
         }
         checks += 1;
+        let (sentinel, head) = (usize::from(sentinel), usize::from(head));
         let bad = damaged(&nodes, usize::from(first));
-        if bad.is_empty() {
+        let ring = match ring_known {
+            Some(true) => ring_break(&nodes, head, sentinel),
+            Some(false) => None,
+            None => {
+                let whole = ring_break(&nodes, head, sentinel).is_none();
+                ring_known = Some(whole);
+                if !whole {
+                    tracing::warn!(head, sentinel, "range guard: the second list's ring is not as read from the code; not checked");
+                }
+                None
+            }
+        };
+        if bad.is_empty() && ring.is_none() {
             let lists = (0..count).filter(|&i| word(&nodes, i, 0) == NONE && word(&nodes, i, 2) != NONE).count();
             if !told_consistent && lists > 0 {
                 told_consistent = true;
@@ -197,33 +322,66 @@ fn guard(base: usize) {
                     count,
                     first,
                     lists,
+                    sentinel,
+                    head,
+                    ring = ring_known == Some(true),
                     "range guard: the allocator's lists read whole (lists: how many start)"
                 );
             }
             if reported {
-                tracing::warn!(
-                    secs = started.elapsed().as_secs(),
-                    "range guard: the lists read whole again"
-                );
+                tracing::warn!(secs = started.elapsed().as_secs(), "range guard: the lists read whole again");
                 reported = false;
             }
             seen = None;
             good = Some(nodes);
             good_at = Instant::now();
         } else {
-            // The same damage, byte for byte, three reads in a row: not a
-            // read across the title's own update.
-            let same = seen.as_ref().is_some_and(|(b, n, _)| *b == bad && *n == nodes);
-            let times = if same { seen.as_ref().map_or(1, |s| s.2 + 1) } else { 1 };
-            if times >= 3 && !reported {
+            // The same damage, byte for byte, read after read: not a read
+            // across the title's own update.
+            let same = seen.as_ref().is_some_and(|(b, r, n, _)| *b == bad && *r == ring && *n == nodes);
+            let times = if same { seen.as_ref().map_or(1, |s| s.3 + 1) } else { 1 };
+            if times >= 10 && !reported {
                 reported = true;
-                report(&nodes, &bad, good.as_deref(), good_at, array, first, started);
+                let mut shown = bad.clone();
+                shown.extend(ring);
+                report(&nodes, &shown, good.as_deref(), good_at, array, first, started);
+                if let Some(last) = ring {
+                    eprintln!(
+                        "  the second list's ring (head {head:#06x}, sentinel {sentinel:#06x}) never comes back: last node {last:#06x}: {}",
+                        fields(&nodes, last)
+                    );
+                }
             }
-            seen = Some((bad, nodes, times));
+            // Mend it when it has held for 2 s and no frame has begun for
+            // 3 s: the title is stuck in it, and its watchdog ends the game
+            // at 20 s.
+            if heal && times >= 20 && frame_since.elapsed() >= Duration::from_secs(3) && heals < 8 {
+                let mut mended = nodes.clone();
+                let writes = mend(&mut mended, usize::from(first), ring.map(|last| (last, sentinel)));
+                let mut ok = 0;
+                for &(at, value) in &writes {
+                    // Each word only if it still holds what was read.
+                    let old = word(&nodes, at / NODE, at % NODE);
+                    if read_u16(array as usize + at) == Some(old) && write_u16(array as usize + at, value) {
+                        ok += 1;
+                    }
+                }
+                heals += 1;
+                eprintln!(
+                    "VIctory: range guard: mended the title's range allocator after {} s without a frame (frame {frame}): {ok} of {} links written {:?}",
+                    frame_since.elapsed().as_secs(),
+                    writes.len(),
+                    writes.iter().map(|&(at, v)| format!("node {:#06x}+{} = {v:#06x}", at / NODE, at % NODE)).collect::<Vec<_>>()
+                );
+                tracing::error!(ok, writes = writes.len(), heals, "range guard: mended a loop in the title's range allocator");
+                seen = None;
+                continue;
+            }
+            seen = Some((bad, ring, nodes, times));
         }
         if last_summary.elapsed() >= Duration::from_secs(600) {
             last_summary = Instant::now();
-            tracing::info!(checks, damaged = reported, "range guard: still watching");
+            tracing::info!(checks, damaged = reported, heals, "range guard: still watching");
         }
     }
 }
@@ -302,5 +460,43 @@ mod tests {
         // The same loop with `first` = 2: node 2 is a way out.
         let nodes = list(&[(NONE, 1), (0, 2), (1, 1)]);
         assert!(damaged(&nodes, 2).is_empty());
+    }
+
+    /// Nodes with `next2`/`prev2` as given (offsets 6 and 4), list 1 unlinked.
+    fn ring(links: &[(u16, u16)]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for &(prev2, next2) in links {
+            v.extend_from_slice(&[0xff; 4]);
+            v.extend_from_slice(&prev2.to_le_bytes());
+            v.extend_from_slice(&next2.to_le_bytes());
+            v.extend_from_slice(&[0; 12]);
+        }
+        v
+    }
+
+    #[test]
+    fn the_second_ring_comes_back_or_breaks() {
+        // Sentinel 0, head 0: 0 -> 1 -> 2 -> 0.
+        let nodes = ring(&[(2, 1), (0, 2), (1, 0)]);
+        assert_eq!(ring_break(&nodes, 0, 0), None);
+        // 0 -> 1 -> 2 -> 1: never back to 0; node 2 is the last before it goes wrong.
+        let nodes = ring(&[(2, 1), (0, 2), (1, 1)]);
+        assert_eq!(ring_break(&nodes, 0, 0), Some(2));
+        // A next2 of 0xffff (the #142 crash) breaks it too.
+        let nodes = ring(&[(2, 1), (0, NONE), (1, 0)]);
+        assert_eq!(ring_break(&nodes, 0, 0), Some(1));
+    }
+
+    #[test]
+    fn mending_ends_both_walks() {
+        let mut nodes = ring(&[(2, 1), (0, 2), (1, 1)]);
+        let writes = mend(&mut nodes, 0, Some((2, 0)));
+        assert_eq!(writes, vec![(2 * NODE + 6, 0), (4, 2)]);
+        assert_eq!(ring_break(&nodes, 0, 0), None);
+        // List 1: 0 -> 1 -> 2 -> 1 below `first` = 3: node 2's next becomes 0xffff.
+        let mut nodes = list(&[(NONE, 1), (0, 2), (1, 1)]);
+        mend(&mut nodes, 3, None);
+        assert!(damaged(&nodes, 3).is_empty());
+        assert_eq!(word(&nodes, 2, 2), NONE);
     }
 }

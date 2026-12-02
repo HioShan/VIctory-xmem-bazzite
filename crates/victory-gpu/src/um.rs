@@ -523,12 +523,20 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
-        reached
-            .saturating_sub(card_kept_for_host())
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+    let default_bytes = reached
+        .saturating_sub(card_kept_for_host())
+        .max(CARD_FOR_TITLE_AT_LEAST);
+    let limit = std::env::var("VICTORY_UM_CARD_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| (mb << 20).clamp(256 << 20, reached))
+        .unwrap_or(default_bytes);
+    tracing::info!(
+        card_mb = limit >> 20,
+        default_mb = default_bytes >> 20,
+        "unified memory VRAM limit (VICTORY_UM_CARD_MB)"
+    );
+    Some((kind as u32, limit))
 }
 
 fn load() -> Option<Um> {
@@ -705,6 +713,7 @@ fn calibrate_reads(um: &Um) {
         crate::safecopy::calibrate(window as *const u8, BYTES)
     };
     unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+    crate::pull::CARD_READ_MB_S.store(plain.max(streaming) as u64, Ordering::Relaxed);
     tracing::info!(
         rep_movsb_mb_s = format_args!("{plain:.0}"),
         streaming_mb_s = format_args!("{streaming:.0}"),
@@ -837,11 +846,17 @@ impl Um {
     fn paging(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            if std::env::var_os("VICTORY_PAGES").is_some_and(|v| v == "0") {
+            let mode = residency::mode();
+            if mode == residency::Moves::None {
                 tracing::info!("unified memory: VICTORY_PAGES=0, each pool stays where it starts");
                 return false;
             }
             let moves = self.pages_move();
+            if moves && mode == residency::Moves::Combined {
+                tracing::info!(
+                    "unified memory: VICTORY_PAGES=wc, pages move between the PC's memory and the card only in the pools the title maps write-combined; every other pool stays in the PC's memory"
+                );
+            }
             if !moves {
                 tracing::warn!(
                     "unified memory: the driver does not move single pages of title memory between the PC's memory and the card (an older RADV than setup.sh builds now): each pool stays where it starts"

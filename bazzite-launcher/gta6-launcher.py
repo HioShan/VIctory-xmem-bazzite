@@ -197,13 +197,18 @@ def last_game() -> dict:
     if KIND == "bench":
         runs = ROOT / "runs"
 
-        script, profile = ("play-xmem-test.sh", "xmemtest") if VARIANT["test"] else ("play-xmem.sh", "xmem")
+        # The main line also counts the games of a test variant it was promoted from (same saves).
+        if VARIANT["test"]:
+            scripts, profiles = ("(play-xmem-test.sh)",), ("xmemtest",)
+        else:
+            scripts, profiles = ("(play-xmem.sh)", "(play-xmem-test.sh)"), ("xmem", "xmemtest")
 
         def played(d: Path) -> bool:
             s = d / "settings.txt"
-            return s.exists() and f"({script})" in s.read_text(errors="replace")
+            return s.exists() and any(x in s.read_text(errors="replace") for x in scripts)
 
-        games = sorted((d for d in runs.glob(f"2*-game-amd-{profile}-*")
+        found = [d for p in profiles for d in runs.glob(f"2*-game-amd-{p}-*")]
+        games = sorted((d for d in found
                         if d.is_dir() and (d / "run.log").exists() and played(d)), key=lambda d: d.name)
         if not games:
             return {"kind": "none", "logs": str(runs)}

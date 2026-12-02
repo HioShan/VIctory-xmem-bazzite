@@ -52,6 +52,12 @@ Everything new is off by default unless the switch column says "on".
 | Opus packets decode on a worker of the connection, off the title's thread (about 30% of a game thread before) | on; `VICTORY_APU_ASYNC=0` for the old way | upstream PR [#155](https://github.com/lobomfz/VIctory-xmem/pull/155), Arvi23; authorship kept |
 | **#47's guard on by default again**: upstream's #83 made `VICTORY_KEEP_GPU_WRITTEN` opt-in. On this PC the merged build then made the shadows of vegetation flicker (ray tracing off); with it on they did not. `VICTORY_CARD_PULL=0` and `VICTORY_CARD_POOL=0` changed nothing there | on; `VICTORY_KEEP_GPU_WRITTEN=0` for upstream's default | ours (2 December) |
 | A launcher window for `./run.sh play` (GTK 4 / libadwaita, Russian and English): the last game's FPS and how it ended, Play, switches and advanced settings, logs; see [bazzite-launcher](bazzite-launcher/README.md) | — | ours |
+| **Page moving only in write-combined pools** (`VICTORY_PAGES=wc`: with every pool moving, the CPU pulled 92 % of moved pages back), cold pages yield above 78 % VRAM, `VICTORY_UM_CARD_MB` | `VICTORY_PAGES=wc` | upstream PR [#165](https://github.com/lobomfz/VIctory-xmem/pull/165), eirik200 (merged with our `VICTORY_CARD_KEPT_MB`) |
+| Card reads by the card's own copies only where the CPU reads card memory slowly (here it reads 2-3 GB/s, so the CPU reads) | `VICTORY_CARD_PULL=auto` (or 0/1) | upstream PR [#173](https://github.com/lobomfz/VIctory-xmem/pull/173), EdouardSence |
+| Textures on the card without a write watch are not re-read every frame; in-block texture eviction by net occupancy | on | upstream PRs [#163](https://github.com/lobomfz/VIctory-xmem/pull/163), victorizando-byte; [#164](https://github.com/lobomfz/VIctory-xmem/pull/164), eirik200 |
+| Pages our copies read kept off the card for a while | `VICTORY_PAGES_CPU_QUIET=75` | upstream PR [#126](https://github.com/lobomfz/VIctory-xmem/pull/126), AndreRese |
+| Waits for scopes that only read flush nothing | `VICTORY_SMART_BARRIERS=1` | zocram4cc/victory-linux-perf `c55765e` (GPL-3.0) |
+| **Range guard mends the hang**: it also checks the allocator's second ring (`next2` from `[+0x908f032]` back to the sentinel `[+0x908f030]`, the walk at `+0x2626977`), and with `=heal`, once the same damage held 2 s and no frame began for 3 s, closes the ring on the sentinel (and cuts a first-list loop with 0xffff), word by word only where the word still holds what was read | `VICTORY_RANGE_GUARD=heal` | ours |
 | Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
 
 ## Measured
@@ -76,20 +82,20 @@ Long play sessions, with frames a second over time, memory and what was seen:
 ## Settings we play with
 
 ```sh
-./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UPSCALER=7 VICTORY_FFX_SCALE=0.75 VICTORY_FSR_HOST=1 \
-  VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1 VICTORY_PAGES=0 VICTORY_FULLSCREEN=1 VICTORY_BVH_BUILDER=0 \
-  VICTORY_MODS=1 VICTORY_NEUTRAL_ALPHA=128 VICTORY_RANGE_GUARD=1 VICTORY_KEEP_GPU_WRITTEN=1 \
-  VICTORY_CARD_PULL=0 VICTORY_CARD_POOL=0
-# more FPS for less distance: VICTORY_LOD_SCALE=0.6 (upstream #133)
+./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UPSCALER=7 VICTORY_FSR_HOST=1 VICTORY_FFX_SCALE=0.67 \
+  VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1 VICTORY_FULLSCREEN=1 VICTORY_BVH_BUILDER=0 VICTORY_MODS=1 \
+  VICTORY_KEEP_GPU_WRITTEN=1 VICTORY_CARD_PULL=auto VICTORY_CARD_POOL=1 VICTORY_LOD_SCALE=0.7 VICTORY_SMART_BARRIERS=1 \
+  VICTORY_PAGES=wc VICTORY_PAGES_CPU_QUIET=75 VICTORY_PAGE_ADAPTIVE=1 VICTORY_NEUTRAL_ALPHA=128 VICTORY_RANGE_GUARD=heal
 ```
 
 Since 1 December without `VICTORY_POOL_MOVE` and with `VICTORY_PAGES=0`: with both moves on, the shadows on bushes
 and hedges jumped from frame to frame (ray tracing off); with both off they stay, frame generation on or off. Which of
 the two causes it is not known yet. Ray tracing (`VICTORY_BVH_BUILDER=1`) is off for now (see below).
 
-`VICTORY_CARD_PULL=0` (and `VICTORY_CARD_POOL=0`): upstream's #93 reads card memory through GPU copies; with
-`VICTORY_PAGES=0` on this PC that cost 11 ms a frame in copies (0.4 ms without) and stutter while driving. #93 was
-measured with pages moving, where it helps.
+Since 2 December evening the main line is the former test line (above): pages move again, but only in the
+write-combined pools (#165), and #173 picks the CPU for card reads here (with `VICTORY_PAGES=0`, #93's GPU copies had
+cost 11 ms a frame). On the same walk: p99 49-53 ms instead of 66, a quarter of the frames over 50 ms. A two-hour game
+is in [bazzite-sessions/2026-12-02-two-hours.md](bazzite-sessions/2026-12-02-two-hours.md).
 
 The BC7 fix, the pipeline-cache writes and YuKongA's texture fixes are on by default and need no setting (1 December,
 evening: a sharper picture). SlaktarnVI's flicker fixes are off by default since the same evening (with them the
