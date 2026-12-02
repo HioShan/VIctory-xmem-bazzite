@@ -759,6 +759,19 @@ fn record_dispatch(
                 victory_gpu::hostfg::Resource { resource: r.resource, description: r.description, state: r.state }
             };
             let s = &dispatch.settings;
+            // The reset flag is the word's low byte, as upstream's
+            // `frame_inputs` reads it (Claude Opus 5.5, CGBJ-087: we took the
+            // whole word; anything in its other bytes made every frame a
+            // reset of the generator's history). The raw word is logged the
+            // first times it changes.
+            {
+                static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() < 8 && !seen.contains(&s[4]) {
+                    seen.push(s[4]);
+                    tracing::info!(word = format_args!("{:#010x}", s[4]), reset = s[4] & 0xff != 0, "frame generation: the title's reset word");
+                }
+            }
             victory_gpu::hostfg::prepare(
                 dispatch.list,
                 slot(1),
@@ -767,7 +780,7 @@ fn record_dispatch(
                 dispatch.motion_scale,
                 dispatch.render_size,
                 f32::from_bits(s[2]),
-                s[4] != 0,
+                s[4] & 0xff != 0,
                 [f32::from_bits(s[5]), f32::from_bits(s[6]), f32::from_bits(s[7]), f32::from_bits(s[8])],
             );
         }
