@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GTA VI
+Name[ru]=GTA VI
+Comment=Launcher for VIctory-xmem (run.sh play)
+Comment[ru]=Лаунчер VIctory-xmem (run.sh play)
+# Put the path of your clone here.
+Exec=python3 /path/to/VIctory-xmem-bazzite/bazzite-launcher/gta6-launcher.py
+Icon=applications-games
+Terminal=false
+Categories=Game;

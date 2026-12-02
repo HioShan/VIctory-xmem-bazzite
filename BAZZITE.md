@@ -51,6 +51,7 @@ Everything new is off by default unless the switch column says "on".
 | Our AMD frame generation on the host is the module `hostfg` (upstream brought its own `framegen`, `VICTORY_FIDELITYFX_FRAMEGEN`, which presents through AMD's proxy swap chain): the presenter makes ours when asked, else upstream's proxy, else the window's own. `VICTORY_FFX_HOST` and `VICTORY_FRAMEGEN` load the PC FidelityFX as upstream's `VICTORY_FSR_HOST` does | as before | ours (merge of 2 December) |
 | Opus packets decode on a worker of the connection, off the title's thread (about 30% of a game thread before) | on; `VICTORY_APU_ASYNC=0` for the old way | upstream PR [#155](https://github.com/lobomfz/VIctory-xmem/pull/155), Arvi23; authorship kept |
 | **#47's guard on by default again**: upstream's #83 made `VICTORY_KEEP_GPU_WRITTEN` opt-in. On this PC the merged build then made the shadows of vegetation flicker (ray tracing off); with it on they did not. `VICTORY_CARD_PULL=0` and `VICTORY_CARD_POOL=0` changed nothing there | on; `VICTORY_KEEP_GPU_WRITTEN=0` for upstream's default | ours (2 December) |
+| A launcher window for `./run.sh play` (GTK 4 / libadwaita, Russian and English): the last game's FPS and how it ended, Play, switches and advanced settings, logs; see [bazzite-launcher](bazzite-launcher/README.md) | — | ours |
 | Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
 
 ## Measured
