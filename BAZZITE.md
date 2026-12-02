@@ -77,13 +77,18 @@ Long play sessions, with frames a second over time, memory and what was seen:
 ```sh
 ./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UPSCALER=7 VICTORY_FFX_SCALE=0.75 VICTORY_FSR_HOST=1 \
   VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1 VICTORY_PAGES=0 VICTORY_FULLSCREEN=1 VICTORY_BVH_BUILDER=0 \
-  VICTORY_MODS=1 VICTORY_NEUTRAL_ALPHA=128 VICTORY_RANGE_GUARD=1 VICTORY_KEEP_GPU_WRITTEN=1
+  VICTORY_MODS=1 VICTORY_NEUTRAL_ALPHA=128 VICTORY_RANGE_GUARD=1 VICTORY_KEEP_GPU_WRITTEN=1 \
+  VICTORY_CARD_PULL=0 VICTORY_CARD_POOL=0
 # more FPS for less distance: VICTORY_LOD_SCALE=0.6 (upstream #133)
 ```
 
 Since 1 December without `VICTORY_POOL_MOVE` and with `VICTORY_PAGES=0`: with both moves on, the shadows on bushes
 and hedges jumped from frame to frame (ray tracing off); with both off they stay, frame generation on or off. Which of
 the two causes it is not known yet. Ray tracing (`VICTORY_BVH_BUILDER=1`) is off for now (see below).
+
+`VICTORY_CARD_PULL=0` (and `VICTORY_CARD_POOL=0`): upstream's #93 reads card memory through GPU copies; with
+`VICTORY_PAGES=0` on this PC that cost 11 ms a frame in copies (0.4 ms without) and stutter while driving. #93 was
+measured with pages moving, where it helps.
 
 The BC7 fix, the pipeline-cache writes and YuKongA's texture fixes are on by default and need no setting (1 December,
 evening: a sharper picture). SlaktarnVI's flicker fixes are off by default since the same evening (with them the
