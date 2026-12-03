@@ -4729,6 +4729,13 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        // The directory shaders read is the host's own copy on the card,
+        // which only the host's copies ahead of a submission change: an
+        // entry reads the same all through a dispatch, whatever the program
+        // stores (the note below, for one, which else parts every access
+        // from the one before it). So the entry of an address looked up
+        // before serves again.
+        self.s.m.mark_pure(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
@@ -6077,13 +6084,15 @@ impl<'a> Lower<'a> {
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
-            let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
-                    let (a, b) = (self.unary(6, a), self.unary(6, b));
-                    self.binary(36, a, b)
-                }
+            // Also where one factor is known finite (testing that one alone
+            // would do): the host compiler (Mesa's NIR) takes this form, and
+            // only this one, for its single `v_mul_dx9_zero_f32`; the test of
+            // the finite factor stayed a compare and a select after the
+            // multiply (some 330 of them in the title's ped skinning program,
+            // 2,126 legacy multiplies). Its zero is +0 as the console's.
+            let asked = {
+                let (a, b) = (self.unary(6, a), self.unary(6, b));
+                self.binary(36, a, b)
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
@@ -12042,6 +12051,7 @@ impl<'a> Lower<'a> {
             139,
             &[h, at, u, mask, al],
         );
+        self.s.m.mark_pure(r);
         [0, 1, 2, 3].map(|n| {
             let x = self.s.m.extract(c, r, n);
             self.as_int(x)

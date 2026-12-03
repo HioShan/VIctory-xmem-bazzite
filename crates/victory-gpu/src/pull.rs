@@ -36,7 +36,8 @@ const PIECE: usize = 4 << 20;
 /// copies off for the run (its thread's buffer is never used again).
 const LONGEST_MS: u32 = 2000;
 
-/// Turned on by a copy that did not end in time.
+/// Turned on by a copy that did not end in time, or by copies that turned
+/// out no faster than the processor's reads.
 static OFF: AtomicBool = AtomicBool::new(false);
 
 /// Since the start: bytes read by copies of the card, and their
@@ -55,6 +56,23 @@ pub(crate) static CARD_READ_MB_S: AtomicU64 = AtomicU64::new(0);
 /// against 2.0 by the processor, same save and place, six minutes each. The
 /// card's copies are for reads at ~100 MB/s (the RX 7900 XTX above).
 const FAST_MB_S: u64 = 1000;
+
+/// Copies must move at least this many quarters of the processor's reads'
+/// speed to be worth their GPU time. On an RX 9070 XT with ray tracing on,
+/// the card's copies read 41-79 MB/s where the processor read 76-97: off.
+/// It was twice the processor's speed; in play here (RX 7900 XTX, i7-13700K,
+/// ray tracing on) the processor read the card's memory at 42-44 MB/s and the copies,
+/// each waited for through the fence's thread, at 75 MB/s: they were turned
+/// off after the first 64 MiB, and the processor read 13.2 GB of it in the
+/// session (play-1202-2207), the frames that refreshed new textures taking
+/// 250-820 ms.
+const WORTH_IT_QUARTERS: u64 = 5;
+
+/// How long a copy's end is asked for in a loop before its event is waited for.
+const SPIN: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Bytes of copies to watch before judging whether they earn their keep.
+const JUDGE_AFTER: u64 = 64 << 20;
 
 /// Whether reads of the card's memory go by its copies: `VICTORY_CARD_PULL=0`
 /// never (by the processor, as before), `=1` always; unset, only where the
@@ -79,6 +97,38 @@ fn on() -> bool {
             !fast
         }
     }) && !OFF.load(Ordering::Relaxed)
+}
+
+/// Whether copies at `copy_mb_s` are clearly faster than processor reads at
+/// `cpu_mb_s`; an unmeasured processor speed leaves the choice alone.
+fn worth_it(copy_mb_s: u64, cpu_mb_s: u64) -> bool {
+    cpu_mb_s == 0 || copy_mb_s.saturating_mul(4) >= cpu_mb_s.saturating_mul(WORTH_IT_QUARTERS)
+}
+
+/// Turns copies off for the run once they have moved enough bytes to judge
+/// and are not clearly faster than the processor's reads. This catches a
+/// busy card, as with ray tracing, where copies are no faster than the BAR.
+fn judge_copies() {
+    let cpu_mb_s = CARD_READ_MB_S.load(Ordering::Relaxed);
+    if cpu_mb_s == 0 || cpu_mb_s >= FAST_MB_S {
+        return;
+    }
+    let bytes = PULLED[0].load(Ordering::Relaxed);
+    let micros = PULLED[1].load(Ordering::Relaxed);
+    if bytes < JUDGE_AFTER || micros == 0 {
+        return;
+    }
+    let copy_mb_s = bytes / micros; // bytes/us == MB/s
+    if worth_it(copy_mb_s, cpu_mb_s) {
+        return;
+    }
+    if !OFF.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            copy_mb_s,
+            cpu_mb_s,
+            "the card's copies of title memory are no faster than the processor's: it reads it from now on"
+        );
+    }
 }
 
 /// A copy queue of our own, beside the host's: a copy waits for nothing the
@@ -108,7 +158,13 @@ fn queue(device: &ID3D12Device) -> Option<&'static Queue> {
                             Type: D3D12_COMMAND_LIST_TYPE_COPY,
                             ..Default::default()
                         })?;
-                    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                    // Shared: vkd3d-proton answers its completed value from
+                    // the semaphore itself, where a plain fence's comes from a
+                    // thread that waits on it and is late by that thread's
+                    // wake ([`Reader::copy`] asks it in a loop).
+                    let fence: ID3D12Fence = device
+                        .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
+                        .or_else(|_| device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
                     Ok(Queue {
                         queue,
                         fence,
@@ -213,14 +269,22 @@ impl Reader {
                 queue.queue.Signal(&queue.fence, *sent).map_err(|_| true)?;
                 *sent
             };
-            if queue.fence.GetCompletedValue() < value {
-                queue
-                    .fence
-                    .SetEventOnCompletion(value, self.event)
-                    .map_err(|_| true)?;
-                if WaitForSingleObject(self.event, LONGEST_MS) != WAIT_OBJECT_0 {
-                    return Err(true);
+            // Asked in a loop first, the thread given up between asks:
+            // a copy takes 0.05-3 ms, and the event came a wake of
+            // vkd3d-proton's fence thread later than the copy ended.
+            let asked = std::time::Instant::now();
+            while queue.fence.GetCompletedValue() < value {
+                if asked.elapsed() >= SPIN {
+                    queue
+                        .fence
+                        .SetEventOnCompletion(value, self.event)
+                        .map_err(|_| true)?;
+                    if WaitForSingleObject(self.event, LONGEST_MS) != WAIT_OBJECT_0 {
+                        return Err(true);
+                    }
+                    break;
                 }
+                std::thread::yield_now();
             }
         }
         Ok(())
@@ -289,6 +353,7 @@ pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
     }
     PULLED[0].fetch_add(len as u64, Ordering::Relaxed);
     PULLED[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    judge_copies();
     true
 }
 
@@ -317,6 +382,18 @@ fn pieces(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copies are kept only where they are clearly faster than the
+    /// processor's reads; an unmeasured speed leaves them alone.
+    #[test]
+    fn copies_are_kept_only_where_clearly_faster() {
+        assert!(worth_it(5_700, 100));
+        assert!(!worth_it(50, 90));
+        // Play here: copies at 75 MB/s, the processor at 43.
+        assert!(worth_it(75, 43));
+        assert!(!worth_it(52, 43));
+        assert!(worth_it(0, 0));
+    }
 
     /// Title memory on the card read back by the card's copies holds what was
     /// written there, at lengths that cut and do not cut [`PIECE`], and how

@@ -3,7 +3,7 @@
 //! CGBJ-067). The library's side is [`crate::hostfg::direct`]; why and how
 //! are there.
 //!
-//! [`Host::present_direct`] runs on the thread that presents the title's
+//! [`Host::present_fg_direct`] runs on the thread that presents the title's
 //! frame: the frame goes into a slot of ours (`real`, the panel drawn on it),
 //! the frame before it is made into the same slot (`made`), the list is sent,
 //! and the slot is handed to [`present_thread`]. That thread is the only one
@@ -430,7 +430,7 @@ impl Host {
     /// presenting thread. With an `overlay` (the interface plane) the frame
     /// is made from the base plane alone and the interface laid over both
     /// frames. `false` if it could not (presented as before then).
-    pub(super) fn present_direct(
+    pub(super) fn present_fg_direct(
         &self,
         p: &mut Presenter,
         texture: &ID3D12Resource,
@@ -442,12 +442,12 @@ impl Host {
         if DIRECT_OFF.load(Ordering::Acquire) || (overlay.is_some() && p.composer.is_none()) {
             return false;
         }
-        if p.direct.as_ref().is_some_and(|d| !d.fits(size, format)) {
-            p.direct = None;
+        if p.fg_direct.as_ref().is_some_and(|d| !d.fits(size, format)) {
+            p.fg_direct = None;
         }
-        if p.direct.is_none() {
+        if p.fg_direct.is_none() {
             match Direct::new(self, &p.swap_chain, size, format) {
-                Ok(d) => p.direct = Some(d),
+                Ok(d) => p.fg_direct = Some(d),
                 Err(e) => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| tracing::warn!(error = %e, "frame generation (direct): no slots; presented as before"));
@@ -455,14 +455,14 @@ impl Host {
                 }
             }
         }
-        if p.direct.as_ref().is_some_and(|d| d.shared.broken.load(Ordering::Acquire)) {
+        if p.fg_direct.as_ref().is_some_and(|d| d.shared.broken.load(Ordering::Acquire)) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("frame generation (direct): a wait on the card failed; presented as before from now on"));
-            p.direct = None;
+            p.fg_direct = None;
             DIRECT_OFF.store(true, Ordering::Release);
             return false;
         }
-        let Some(direct) = p.direct.as_mut() else { return false };
+        let Some(direct) = p.fg_direct.as_mut() else { return false };
         // A slot neither the presenting thread holds nor the card may still
         // read (its last copy out and its last writing list, which also wrote
         // its composer views, have run).
@@ -534,7 +534,7 @@ impl Host {
                     list.ResourceBarrier(&pre);
                     let Some(composer) = p.composer.as_mut() else { return false };
                     if composer
-                        .record(self, COMPOSE_BASE + 2 * slot, list, [(texture, base_fmt), (over, over_fmt)], real, size)
+                        .record(self, COMPOSE_BASE + 2 * slot, list, [(texture, base_fmt), (over, over_fmt)], real, size, (0, 0, size.0, size.1))
                         .is_err()
                     {
                         copy.close();
@@ -558,6 +558,7 @@ impl Host {
                             [(made, made_fmt), (over, over_fmt)],
                             made_ui,
                             size,
+                            (0, 0, size.0, size.1),
                         );
                         list.ResourceBarrier(&[transition(
                             made_ui,

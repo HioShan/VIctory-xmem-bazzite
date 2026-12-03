@@ -1,8 +1,8 @@
 # xmem on Bazzite with an RX 9070 XT — the `bazzite` branch
 
-This branch is [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (`main` at `6dbc3e7`, merged in on
-2 December; before that `37bb30f`) with the changes below. Several rows below were upstream PRs we carried and that
-upstream has since merged (#31, #38, #43, #44, #45, #47, #67, #87/#100, #28); upstream's own versions are used for them now. The changes are used and measured on one PC. **No game files, game data, logs, saves or binaries are included.** Bring your own
+This branch is [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (`main` at `97c995c`, merged in on
+3 December; before that `6dbc3e7` and `37bb30f`) with the changes below. Several rows below were upstream PRs we carried and that
+upstream has since merged (#31, #38, #43, #44, #45, #47, #67, #87/#100, #28, and since 3 December #193, #194, #195); upstream's own versions are used for them now. The changes are used and measured on one PC. **No game files, game data, logs, saves or binaries are included.** Bring your own
 dump. License: GPL-3.0-or-later, as upstream; every change keeps its author and names where it came from.
 
 | | |
@@ -59,10 +59,12 @@ Everything new is off by default unless the switch column says "on".
 | Waits for scopes that only read flush nothing | `VICTORY_SMART_BARRIERS=1` | zocram4cc/victory-linux-perf `c55765e` (GPL-3.0) |
 | **Range guard mends the hang**: it also checks the allocator's second ring (`next2` from `[+0x908f032]` back to the sentinel `[+0x908f030]`, the walk at `+0x2626977`), and with `=heal`, once the same damage held 2 s and no frame began for 3 s, closes the ring on the sentinel (and cuts a first-list loop with 0xffff), word by word only where the word still holds what was read | `VICTORY_RANGE_GUARD=heal` | ours |
 | **The long-session hang fixed where it starts** ([#142](https://github.com/lobomfz/VIctory-xmem/issues/142)): the title's `+0xbc0380` (its only caller is `+0x82cd41`) checks a slot's sizes without the range allocator's lock and then frees and allocates its ranges. Two workers in it for the same slot both allocate, and the second overwrites the first's live node. The `call` now goes to a stub that holds the allocator's own lock (`[+0x76b8e70]`, recursive) across the whole function. Also, `is_free_node` (`+0xad52d0`) took `0xffff` for a free node (the crash at `+0xad533c`); its `je` at `+0xad52e2` becomes `jbe`. Both sites are compared byte for byte first and left alone if they differ | on; `VICTORY_ALLOC_LOCK=0` for the old way | after Lightje's analysis and fix in #142 (their capture found the race); code written for this branch (`crates/victory-loader/src/alloc_race.rs`) |
-| Window glass: no dark stripes every other frame (the light-grid dither read the lane number of 64-lane waves); no grey drips (the dirt opacity held at a constant, 0.4 keeps the panes' brightness) | `VICTORY_GLASS_DITHER_OFF=1`, `VICTORY_GLASS_DIRT_OPACITY=0.4` (shader cache key) | upstream PRs [#193](https://github.com/lobomfz/VIctory-xmem/pull/193), [#194](https://github.com/lobomfz/VIctory-xmem/pull/194), kyle41313; authorship kept |
-| A per-pixel kill continues as a helper lane (glass speckle). **Not used here**: with it the shadows of bushes, palms and everything else flickered; without it at once they did not | `VICTORY_KILL_CONTINUE=1` | upstream PR [#195](https://github.com/lobomfz/VIctory-xmem/pull/195), kyle41313; authorship kept |
+| Window glass: no dark stripes every other frame (the light-grid dither read the lane number of 64-lane waves); no grey drips (the dirt opacity held at a constant, 0.4 keeps the panes' brightness) | `VICTORY_GLASS_DITHER_OFF=1`, `VICTORY_GLASS_DIRT_OPACITY=0.4` (shader cache key) | upstream PRs (merged upstream since) [#193](https://github.com/lobomfz/VIctory-xmem/pull/193), [#194](https://github.com/lobomfz/VIctory-xmem/pull/194), kyle41313; authorship kept |
+| A per-pixel kill continues as a helper lane (glass speckle). **Not used here**: with it the shadows of bushes, palms and everything else flickered; without it at once they did not | `VICTORY_KILL_CONTINUE=1` | upstream PR [#195](https://github.com/lobomfz/VIctory-xmem/pull/195) (merged upstream since), kyle41313; authorship kept |
 | #165 follow-up: the early yield of cold pages is opt-in, pages the card has seen are skipped, and the GTT room is checked first | `VICTORY_PAGE_YIELD_PCT` | upstream PR [#165](https://github.com/lobomfz/VIctory-xmem/pull/165), eirik200 |
 | Our frame generation makes a frame only once the frame before last has landed on the card (a checked wait of up to 2 s; a pair that does not land is skipped and counted in the log), so AMD's context never reads resources still being written | on with `VICTORY_FRAMEGEN_DIRECT=1` | ours, after a review by Codex |
+| **Upstream `main` `97c995c` merged in** (3 December: #253 to #266, #166, #188, #211 and others). Upstream's own direct frame generation ([#253](https://github.com/lobomfz/VIctory-xmem/pull/253), `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1`) sits beside ours: ours is `Presenter::fg_direct` and `Host::present_fg_direct` now, and its composer draws over the whole back buffer (upstream's `compose::record` takes a rectangle since `ed52726`). The swap chain is ours when ours is on, else upstream's direct or proxy one, else the window's own | — | merge, ours |
+| The card's frame clock kept at 10 ms: upstream [#261](https://github.com/lobomfz/VIctory-xmem/pull/261) makes it follow the title's interval when the switch is unset (30 a second in the world), while the loader still tells the title 10 ms. With 10 ms set, pacing is as it was before the merge | `VICTORY_FRAME_INTERVAL_MS=10` (in our settings) | ours |
 | Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
 
 ## Measured
@@ -81,6 +83,11 @@ screen at least 5 ms after the one before (a made frame shown right after a real
 | xmem, Series X, 2560×1440 output | 36.6 fps | 47 ms | 0 |
 | A copy-based VIctory fork, Series S, 1080p, same PC | 25.1 fps | 129 ms | 70 |
 
+3 December, after merging upstream `97c995c`, the same walk with the settings below (1080p output, FSR at 0.67, our
+frame generation; the log's medians in scenes of 1,500 draws or more): real frames 40.4 a second (38.1 on the line of
+2 December), shown 65 (61); MangoHud: frames over 50 ms 0 (33), over 100 ms 0 (9), the longest 50 ms (362), the 1 %
+low 29.7 fps (16.2). One walk each.
+
 Long play sessions, with frames a second over time, memory and what was seen:
 [one hour, 1 December](bazzite-sessions/2026-12-01-one-hour.md) (no crash; real frames median 36.5, shown 71.7).
 
@@ -91,7 +98,7 @@ Long play sessions, with frames a second over time, memory and what was seen:
   VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1 VICTORY_FULLSCREEN=1 VICTORY_BVH_BUILDER=0 VICTORY_MODS=1 \
   VICTORY_KEEP_GPU_WRITTEN=1 VICTORY_CARD_PULL=auto VICTORY_CARD_POOL=1 VICTORY_LOD_SCALE=0.7 VICTORY_SMART_BARRIERS=1 \
   VICTORY_PAGES=wc VICTORY_PAGES_CPU_QUIET=75 VICTORY_PAGE_ADAPTIVE=1 VICTORY_NEUTRAL_ALPHA=128 VICTORY_RANGE_GUARD=heal \
-  VICTORY_GLASS_DITHER_OFF=1 VICTORY_GLASS_DIRT_OPACITY=0.4
+  VICTORY_GLASS_DITHER_OFF=1 VICTORY_GLASS_DIRT_OPACITY=0.4 VICTORY_FRAME_INTERVAL_MS=10
 ```
 
 The range allocator fix (`VICTORY_ALLOC_LOCK`) is on without a setting.
@@ -141,6 +148,15 @@ from the SDK's `signedbin`), not included here.
   games here so far, not yet in one of hours. The range guard stays on to catch anything left.
 - **Ray tracing** with the hardware node test: the shadows of palm trees appeared and vanished from frame to frame.
   The #43 barrier above is the first candidate; not tried in play yet. Off for now.
+- **Long evening shadows** of bushes and palms flicker or are missing (the shadow on the road is there one moment and
+  gone the next), ray tracing off; with ray tracing on every shadow of the vegetation flickers. No switch here changes
+  it (build, page moving, barriers, frame generation, render scale, card pool: ten runs). Upstream
+  [#23](https://github.com/lobomfz/VIctory-xmem/issues/23) found bad top-level nodes in the title's distant shadow
+  trace, and the author of [#204](https://github.com/lobomfz/VIctory-xmem/pull/204) (same card) traced flickering ray
+  traced shadows to the order lists are translated in. Waiting for a fix.
+- **Wine's wait-on-address wake race** (upstream [#266](https://github.com/lobomfz/VIctory-xmem/pull/266): a random
+  crash in `RtlWakeAddressSingle`, or a freeze): GE-Proton 11-11, used here, already has Wine's fix (checked in its
+  `ntdll.dll`: both wake functions unlink the waiter before clearing its address); GE-Proton 11-7 does not.
 - **Series S** with xmem: the world stays black on this PC (only the interface shows).
 - In the city the title's own processor work (traffic, crowds) holds frames to ~30 at times.
 
