@@ -506,6 +506,8 @@ extern "C" fn ffxCreateContext(
         flags = format_args!("{:#x}", upscale.flags),
         "FidelityFX: upscaler context on the host"
     );
+    // The HUD's render size until the first dispatch says its own.
+    victory_gpu::external::upscale_render(upscale.max_render);
     // Frame generation (`VICTORY_FRAMEGEN=1`, ported from gleaf-6's fork) is
     // made from the upscaler's: its flags carry the depth and motion-vector
     // bits, its largest render size is the frame generation one.
@@ -748,6 +750,7 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        victory_gpu::external::upscale_render(dispatch.render_size);
         // The frame generation prepare (`VICTORY_FRAMEGEN=1`), after the
         // upscale on the same list: the depth and the motion vectors it read,
         // at the size it rendered. The settings: sharpening, sharpness, frame

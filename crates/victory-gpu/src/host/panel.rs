@@ -1986,7 +1986,12 @@ impl Panel {
                 .last_hitch
                 .map(|(hms, at)| (hms, now.saturating_duration_since(at).as_secs())),
             output_size: self.output_size,
-            render_size: upscaler.render_size(self.output_size),
+            // The size the host's upscaler was given (CGBJ-102: with
+            // VICTORY_FSR_HOST=1 and no VICTORY_FFX_SCALE the title picks its
+            // own, 1440x810 at 1080p, not the 2/3 estimate); the estimate
+            // without a host upscaler.
+            render_size: crate::external::upscale_render_size()
+                .unwrap_or_else(|| upscaler.render_size(self.output_size)),
             upscaler,
             mode_tag,
             proc_cpu_pct: self.cpu.proc_pct,

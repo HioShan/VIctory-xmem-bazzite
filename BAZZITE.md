@@ -1,7 +1,7 @@
 # xmem on Bazzite with an RX 9070 XT — the `bazzite` branch
 
 This branch is [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (`main` at `97c995c`, merged in on
-3 December; before that `6dbc3e7` and `37bb30f`) with the changes below. Several rows below were upstream PRs we carried and that
+3 December, plus two later upstream changes picked on 4 December; before that `6dbc3e7` and `37bb30f`) with the changes below. Several rows below were upstream PRs we carried and that
 upstream has since merged (#31, #38, #43, #44, #45, #47, #67, #87/#100, #28, and since 3 December #193, #194, #195); upstream's own versions are used for them now. The changes are used and measured on one PC. **No game files, game data, logs, saves or binaries are included.** Bring your own
 dump. License: GPL-3.0-or-later, as upstream; every change keeps its author and names where it came from.
 
@@ -35,7 +35,7 @@ Everything new is off by default unless the switch column says "on".
 | A slot whose texture is let go while still shown reads the neutral gray texture instead of a null view (black, or green in two-channel and YCoCg formats) | `VICTORY_UNMAKE_NEUTRAL=1` | idea from upstream issue [#37](https://github.com/lobomfz/VIctory-xmem/issues/37) |
 | The card memory the host keeps for itself (12 GiB by default, which leaves the title about 4 GB of a 16 GB card) | `VICTORY_CARD_KEPT_MB` | ours |
 | DirectStorage workers (at most 8 by default; zlib and BCPack are unpacked on the CPU) | `VICTORY_DSTORAGE_WORKERS` | ours |
-| The F3 panel names the title's upscale served by the PC's FSR (`VICTORY_FFX_HOST`) with its real render size | — | ours |
+| The F3 panel names the title's upscale served by the PC's FSR (`VICTORY_FFX_HOST`) with its real render size. Since 4 December also with `VICTORY_FSR_HOST=1` and no `VICTORY_FFX_SCALE`, where the title picks its own render size (1440×810 at a 1080p output) and the panel showed an estimate of 2/3 of the output (1280×720): FidelityFX reports the context's largest render size, then each dispatch's own | — | ours |
 | Hardware BVH64 node test: canonical 64-bit node address and a zero-based full-range descriptor (lazy pages are not hidden from it, here only while ray tracing runs); translator version 11 | with ray tracing | upstream PR [#38](https://github.com/lobomfz/VIctory-xmem/pull/38), HeroOfOlympus (ported) |
 | `memory_ready` and a UAV barrier before hardware BVH64 reads | with ray tracing | upstream PR [#43](https://github.com/lobomfz/VIctory-xmem/pull/43) `8b6e7df`, Austin; authorship kept |
 | Pool: tightest free range; the page mover no longer holds the title back; page-pool pages in the driver's tally | (see the PR) | upstream PR [#44](https://github.com/lobomfz/VIctory-xmem/pull/44), k-qno1 |
@@ -66,6 +66,8 @@ Everything new is off by default unless the switch column says "on".
 | **Upstream `main` `97c995c` merged in** (3 December: #253 to #266, #166, #188, #211 and others). Upstream's own direct frame generation ([#253](https://github.com/lobomfz/VIctory-xmem/pull/253), `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1`) sits beside ours: ours is `Presenter::fg_direct` and `Host::present_fg_direct` now, and its composer draws over the whole back buffer (upstream's `compose::record` takes a rectangle since `ed52726`). The swap chain is ours when ours is on, else upstream's direct or proxy one, else the window's own | — | merge, ours |
 | The card's frame clock kept at 10 ms: upstream [#261](https://github.com/lobomfz/VIctory-xmem/pull/261) makes it follow the title's interval when the switch is unset (30 a second in the world), while the loader still tells the title 10 ms. With 10 ms set, pacing is as it was before the merge | `VICTORY_FRAME_INTERVAL_MS=10` (in our settings) | ours |
 | Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
+| Texture queue: the slots waiting for an upload are kept ordered by the frame they are due, and the census counts change as slots come, go and change, so a frame reads only the slots that are due instead of walking every slot under the queue's lock (upstream measured 1.9 ms a frame with about 27,000 slots waiting, 1.5 µs after). The result is the same; a randomized test checks it against the full walk | on | upstream `00e353f` (after `97c995c`), TreXito; authorship kept |
+| Pipeline library loads of different names no longer wait for each other: only loads of one exact name exclude each other, and different names share only a brief bookkeeping lock, never the driver's load call (before, names shared 64 locks by a hash) | on | upstream PR [#335](https://github.com/lobomfz/VIctory-xmem/pull/335) `1d234cc`, loyodea; authorship kept |
 
 ## Measured
 
@@ -144,8 +146,9 @@ from the SDK's `signedbin`), not included here.
   minutes; others have since seen it on RDNA 3 and RDNA 4, ray tracing on and off, and one report has it far more
   often in `diagnostics` builds (ours is a release build). On 2 December it came back after 2 h 11 min, in the
   second list (`+0x2626977`). Since then Lightje found the cause in [#142](https://github.com/lobomfz/VIctory-xmem/issues/142):
-  a race in the title's own code, not a stray write. `VICTORY_ALLOC_LOCK` (above, on) closes it; it has run in short
-  games here so far, not yet in one of hours. The range guard stays on to catch anything left.
+  a race in the title's own code, not a stray write. `VICTORY_ALLOC_LOCK` (above, on) closes it. On 3 December it ran in three
+  sessions (58 min, 1 h 48 min, 3 h 17 min) with both patch sites applied and no damaged list; the longest ended with
+  a lost device (`0x887A0005`), cause not known. The range guard stays on to catch anything left.
 - **Ray tracing** with the hardware node test: the shadows of palm trees appeared and vanished from frame to frame.
   The #43 barrier above is the first candidate; not tried in play yet. Off for now.
 - **Long evening shadows** of bushes and palms flicker or are missing (the shadow on the road is there one moment and

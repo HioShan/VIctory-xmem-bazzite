@@ -3,6 +3,8 @@
 //! device, a title texture's host copy in the state the library is told,
 //! and the host list itself.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
@@ -64,6 +66,26 @@ impl Recording<'_> {
             },
         );
     }
+}
+
+/// The size the title renders at for the host's upscaler, width in the high
+/// half and height in the low; 0 before the first context.
+static UPSCALE_RENDER: AtomicU64 = AtomicU64::new(0);
+
+/// The title renders at `size` for the host's upscaler: a new context's
+/// largest render size, then each dispatch's own. The statistics HUD shows it
+/// in place of the size it would estimate from the switches (Claude Opus 5.5,
+/// CGBJ-102).
+pub fn upscale_render(size: [u32; 2]) {
+    if size[0] != 0 && size[1] != 0 {
+        UPSCALE_RENDER.store((u64::from(size[0]) << 32) | u64::from(size[1]), Ordering::Relaxed);
+    }
+}
+
+/// The last size [`upscale_render`] was told; `None` before any.
+pub(crate) fn upscale_render_size() -> Option<[u32; 2]> {
+    let packed = UPSCALE_RENDER.load(Ordering::Relaxed);
+    (packed != 0).then(|| [(packed >> 32) as u32, packed as u32])
 }
 
 /// The producer recorded its output on the host's command list.
