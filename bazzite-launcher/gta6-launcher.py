@@ -16,6 +16,31 @@
 # this launcher, nothing from the game). Without them the window is plain libadwaita.
 #
 # Command line: --summary (the last game as text, in --lang ru|en), --json, --selftest (build the window, show nothing).
+# Claude Opus 5.5, CGBJ-106 (04.12): an advanced row for the evening-shadow tries of the c856029 build (VICTORY_THIN_ORDER,
+# VICTORY_INDIRECT_ALONE, both; off by default, as play-xmem.sh's order/alone), and the GHST trainer's keys in its subtitle.
+# Claude Opus 5.5, CGBJ-108 (04.12): an advanced row for the city-stutter A/B, beside play-xmem.sh only: DirectStorage on 8
+# workers (play-xmem.sh dsw8) or the diagnostics build of the same version (play-xmem.sh diag); "Default" changes nothing.
+# Claude Opus 5.5, CGBJ-112 (04.12): that row now leaves play-xmem.sh's new defaults on, or brings one back as before:
+# 16 loading threads (dsw16), command buffers remade (keepold), the guards' lock alone at loading (streamold); diag stays.
+# Claude Opus 5.5, CGBJ-113 (04.12): an advanced row "Свет (тест)" beside play-xmem.sh only: the light build's fixes for
+# dark rooms and shining matte cloth together or one by one (play-xmem.sh light, lightfsr, lamps, keptdepth), or the
+# main build with the light measured (lightprobe). "Default" changes nothing.
+# Claude Fable 5.2, CGBJ-115 (04.12): the window is made plain (the tester: "в настройках я буквально теряюсь"). Four rows are
+# always seen: Graphics (smooth / balanced / pretty: play-xmem.sh's detail presets), Night (the floor of the indirect
+# light: play-xmem.sh night0|night1|night2), frame generation, the trainer. Everything else is inside one folded row
+# "Для опытных". The rows of the tries that are settled are gone (More FPS, evening shadows, the micro-stutter items,
+# the light test: the light fixes are play-xmem.sh's defaults now); play-xmem.sh still takes their options by hand.
+# New inside the folded row: the shader translation fix of CGBJ-114 (play-xmem.sh wave) and "Замеры" (diag, lightprobe).
+# A config saved before this scheme keeps only the language, the switches and the user's own settings (load_config).
+# Claude Fable 5.2, CGBJ-118 (04.12): one more row inside "Для опытных", beside play-xmem.sh only: the three things
+# new in CGBJ-118 (the frame generation's presenting thread, textures placed tightly, small send buffers) all on, or
+# one of them or all as before (play-xmem.sh fgold, tightold, sendold).
+# Claude Opus 5.5, CGBJ-119 (05.12): one more row beside it: the shaders of CGBJ-119 (records' places and ranges, on by
+# default in play-xmem.sh) or as before (play-xmem.sh recordold).
+# Claude Opus 5.5, CGBJ-120 (05.12): a row "Резкость FSR" after the picture's sharpness, with any launch: the FSR
+# upscaler's own sharpening (VICTORY_FSR_SHARPNESS), which the title leaves off; the first choice changes nothing.
+# Claude Opus 5.5, CGBJ-123 (05.12): one more row beside CGBJ-119's: the submissions' parts in one call to the queue
+# (on by default in play-xmem.sh), or as before (play-xmem.sh partsold).
 # Exit code 3: no GTK 4 / libadwaita.
 import json
 import os
@@ -40,16 +65,56 @@ T = {
         "fps_world": "FPS в мире", "range": "от {a} до {b} FPS", "shown": ", с генерацией кадров ~{n} на экране",
         "guard": "Сторож списков: {v}", "guard_ok": "всё цело", "guard_bad": "нашёл порчу — смотри лог",
         "play": "Играть", "running": "Игра уже запущена",
-        "options": "Настройки запуска", "options_desc": "Запоминаются до следующего раза",
-        "trainer": "Моды и трейнер", "trainer_sub": "DLL из папки mods (например, gta6master: меню на Insert)",
-        "fg": "Генерация кадров", "fg_sub": "AMD FSR 3: примерно вдвое больше кадров на экране; при быстрой езде бывают двоения",
-        "lod": "Больше FPS", "lod_sub": "Детальные модели ближе (около 620 м вместо 1000 м)",
+        "options": "Настройки", "options_desc": "Запоминаются. Остальное менять не обязательно",
+        "quality": "Графика",
+        "quality_sub": "Плавно — меньше рывков в городе, но дальние объекты и тени проще. Красиво — как было раньше, "
+                       "но медленнее",
+        "q_smooth": "Плавно", "q_balanced": "Баланс", "q_pretty": "Красиво",
+        "night": "Ночь", "night_sub": "Подсветка тёмных мест ночью. День не меняется",
+        "n_game": "Как в игре", "n_brighter": "Светлее", "n_mid": "Ещё светлее", "n_much": "Намного светлее",
+        "measure": "Замер рывков (один заезд)",
+        "measure_sub": "Включите, нажмите «Играть» и покатайтесь по городу 5–7 минут. Пишет, чем занята игра "
+                       "во время рывков; игра при этом чуть медленнее. Выключится сам",
+        "pace": "Ритм кадров (опыт)",
+        "pace_sub": "Ровные 30 кадров в мире, как на консоли; с генерацией на экране 60. В игре ещё не проверено",
+        "pace_30": "Ровные 30",
+        "blocks": "Запас памяти кадра",
+        "blocks_sub": "Игре дано 96 блоков вместо её 32, чтобы запись кадра не ждала видеокарту (рывки в городе). "
+                      "Если игра с этим не запускается или вылетает, поставьте «Как в игре»",
+        "blocks_96": "Увеличенный (96)", "blocks_32": "Как в игре (32)",
+        "new118": "Новое в сборке CGBJ-118",
+        "new118_sub": "Три новинки: генерация кадров больше не теряет кадры игры, текстуры занимают меньше памяти "
+                      "карты, буферы отправки тоже. Если стало хуже, верните одну как было и скажите, что помогло",
+        "n118_all": "Всё включено", "n118_fg": "Показ кадров как раньше", "n118_tex": "Текстуры как раньше",
+        "n118_send": "Буферы как раньше", "n118_none": "Всё как раньше",
+        "new119": "Новое в сборке CGBJ-119",
+        "new119_sub": "Шейдеры быстрее находят текстуры и буферы (около +4 % кадров в замере). Если появились "
+                      "неправильные текстуры или мусор на экране, поставьте «Шейдеры как раньше» и скажите",
+        "n119_all": "Всё включено", "n119_record": "Шейдеры как раньше",
+        "new123": "Новое в сборке CGBJ-123",
+        "new123_sub": "Работа кадра уходит в видеокарту меньшим числом вызовов: при подгрузке текстур меньше "
+                      "ожидания, ровнее кадры. Если появились мусор или мерцание, поставьте «Как раньше» и скажите",
+        "n123_on": "Включено", "n123_old": "Как раньше",
+        "trainer": "Трейнер и моды",
+        "trainer_sub": "Трейнер GHST: меню F4; F7 снять розыск, F8 никогда не разыскивают, F9 бессмертие, "
+                       "Shift+F10 оружие, Shift+F11 машина",
+        "fg": "Генерация кадров", "fg_sub": "Вдвое больше кадров на экране. Выключите, если при езде двоится картинка",
         "window": "В окне", "window_sub": "Вместо полного экрана",
-        "advanced": "Для опытных", "advanced_desc": "«По умолчанию» ничего не меняет",
+        "advanced": "Для опытных", "advanced_desc": "Обычно трогать не нужно. «По умолчанию» ничего не меняет",
         "default": "По умолчанию", "on": "Вкл", "off": "Выкл",
-        "console": "Консоль", "output": "Разрешение вывода", "scale": "Масштаб рендера (FSR 4)",
-        "scale_sub": "Меньше — быстрее, больше — чётче", "rt": "Трассировка лучей", "rt_sub": "Пока сыровата: мерцают тени",
-        "pages": "Перенос страниц на видеокарту", "pages_sub": "Выкл — стабильнее (меньше мерцания и зависаний)",
+        "console": "Консоль", "output": "Разрешение вывода", "scale": "Чёткость картинки",
+        "scale_sub": "Меньше — быстрее, больше — чётче",
+        "sharp": "Резкость FSR", "sharp_sub": "Дополнительная резкость после FSR. В игре выключена; на FPS не влияет",
+        "sh_off": "Как в игре (выкл.)", "sh_soft": "Слабая", "sh_mid": "Средняя", "sh_strong": "Сильная",
+        "rt": "Трассировка лучей", "rt_sub": "Пока сыровата: мерцают тени",
+        "wave": "Исправление шейдеров (тест)",
+        "wave_sub": "Против тёмных полос на стёклах. Первый запуск с ним дольше минут на десять; в игре ещё не проверено",
+        "diag": "Замеры", "diag_sub": "Для поиска причин, не для игры: один заезд, потом верните «Выкл»",
+        "dg_stutter": "Замер рывков", "dg_light": "Замер света",
+        "sync": "Синхронизация Wine", "sync_default": "FSync (по умолчанию)",
+        "pages": "Память игры на видеокарте",
+        "pages_sub": "«Вся» может прибавить FPS, но может мерцать",
+        "pg_all": "Вся (опыт)",
         "panel": "Панель производительности (F3)", "panel_full": "Полная", "panel_compact": "Компактная",
         "panel_fps": "Только FPS", "guard_row": "Сторож списков", "guard_row_sub": "Пишет в лог, если портится список памяти игры (зависание в погоне, xmem #57)",
         "extra": "Свои настройки", "extra_hint": "VICTORY_X=значение через пробел", "extra_bad": "Не подходит: {s}",
@@ -73,16 +138,58 @@ T = {
         "fps_world": "FPS in the world", "range": "{a} to {b} FPS", "shown": ", ~{n} shown with frame generation",
         "guard": "Range guard: {v}", "guard_ok": "all whole", "guard_bad": "found damage, see the log",
         "play": "Play", "running": "The game is running",
-        "options": "Launch settings", "options_desc": "Kept for next time",
-        "trainer": "Mods and trainer", "trainer_sub": "DLLs of the mods folder (gta6master, say: menu on Insert)",
-        "fg": "Frame generation", "fg_sub": "AMD FSR 3: about twice the frames on screen; fast driving can show doubled edges",
-        "lod": "More FPS", "lod_sub": "Detailed models closer (about 620 m instead of 1000 m)",
+        "options": "Settings", "options_desc": "Kept for next time. The rest need not be changed",
+        "quality": "Graphics",
+        "quality_sub": "Smooth: less stutter in the city, simpler distant objects and shadows. Pretty: as it was before, "
+                       "but slower",
+        "q_smooth": "Smooth", "q_balanced": "Balanced", "q_pretty": "Pretty",
+        "night": "Night", "night_sub": "Lifts the dark places at night. The day stays as it is",
+        "n_game": "As the game has it", "n_brighter": "Brighter", "n_mid": "Brighter still", "n_much": "Much brighter",
+        "measure": "Stutter measured (one run)",
+        "measure_sub": "Turn it on, press Play and drive around the city for 5 to 7 minutes. Writes what the game "
+                       "is busy with during stutters; the game is a little slower meanwhile. Turns itself off",
+        "pace": "Frame pace (a try)",
+        "pace_sub": "30 even frames a second in the world, as on the console; 60 shown with frame generation. "
+                    "Not yet checked in the game",
+        "pace_30": "Even 30",
+        "blocks": "Frame memory reserve",
+        "blocks_sub": "The game is given 96 blocks in place of its 32, so that recording a frame does not wait for "
+                      "the card (stutter in the city). If the game does not start or crashes with it, pick “As in the game”",
+        "blocks_96": "Larger (96)", "blocks_32": "As in the game (32)",
+        "new118": "New in build CGBJ-118",
+        "new118_sub": "Three things: frame generation no longer loses the game's frames, textures take less of the "
+                      "card's memory, and so do the send buffers. If something got worse, put one back and say which helped",
+        "n118_all": "All on", "n118_fg": "Frame showing as before", "n118_tex": "Textures as before",
+        "n118_send": "Buffers as before", "n118_none": "All as before",
+        "new119": "New in build CGBJ-119",
+        "new119_sub": "Shaders find textures and buffers faster (about +4 % frames in the bench). If wrong textures "
+                      "or garbage show up, pick “Shaders as before” and say so",
+        "n119_all": "All on", "n119_record": "Shaders as before",
+        "new123": "New in build CGBJ-123",
+        "new123_sub": "The frame's work goes to the graphics card in fewer calls: less waiting while textures "
+                      "stream in, steadier frames. If garbage or flicker shows up, pick “As before” and say so",
+        "n123_on": "On", "n123_old": "As before",
+        "trainer": "Trainer and mods",
+        "trainer_sub": "The GHST trainer: menu on F4; F7 clear wanted level, F8 never wanted, "
+                       "F9 invincible, Shift+F10 weapons, Shift+F11 vehicle",
+        "fg": "Frame generation", "fg_sub": "Twice the frames on screen. Turn it off if edges double while driving",
         "window": "Windowed", "window_sub": "Instead of full screen",
-        "advanced": "Advanced", "advanced_desc": "“Default” changes nothing",
+        "advanced": "Advanced", "advanced_desc": "Usually left alone. “Default” changes nothing",
         "default": "Default", "on": "On", "off": "Off",
-        "console": "Console", "output": "Output size", "scale": "Render scale (FSR 4)",
-        "scale_sub": "Lower is faster, higher is sharper", "rt": "Ray tracing", "rt_sub": "Still rough: shadows flicker",
-        "pages": "Page moving to the card", "pages_sub": "Off is steadier (less flicker, fewer hangs)",
+        "console": "Console", "output": "Output size", "scale": "Picture sharpness",
+        "scale_sub": "Lower is faster, higher is sharper",
+        "sharp": "FSR sharpening", "sharp_sub": "Sharpening after FSR. The game leaves it off; no cost in FPS",
+        "sh_off": "As in the game (off)", "sh_soft": "Light", "sh_mid": "Medium", "sh_strong": "Strong",
+        "rt": "Ray tracing", "rt_sub": "Still rough: shadows flicker",
+        "wave": "Shader fix (test)",
+        "wave_sub": "Against dark bands on window glass. The first run with it takes about ten minutes longer; not yet "
+                    "checked in the game",
+        "diag": "Measurements", "diag_sub": "For finding causes, not for playing: one run, then back to “Off”",
+        "dg_stutter": "Stutter measured", "dg_light": "Light measured",
+        "sync": "Wine synchronization", "sync_default": "FSync (default)",
+        "pages": "Game memory on the card",
+        "pages_sub": "“All” may add FPS, but may flicker",
+        "pg_all": "All (a try)",
         "panel": "Performance panel (F3)", "panel_full": "Full", "panel_compact": "Compact",
         "panel_fps": "FPS only", "guard_row": "Range guard", "guard_row_sub": "Logs it when the game's memory list gets damaged (the chase hang, xmem #57)",
         "extra": "Your own settings", "extra_hint": "VICTORY_X=value, space-separated", "extra_bad": "Not valid: {s}",
@@ -104,14 +211,37 @@ T = {
 }
 
 
+# Claude Fable 5.2, CGBJ-115: the window's rows are new. A config saved before this scheme (no "scheme": 115) keeps the
+# language, the switches (trainer, frame generation, window, range guard), the user's own settings and the build
+# variant; every other choice goes back to the default once (the rows it was made in are gone or mean something else:
+# "More FPS" is the Graphics row now, the light fixes are defaults). Every save stamps the scheme.
+# Claude Fable 5.2, CGBJ-116: the rows are those of 115 with one more level in the night row, between "brighter" and
+# "much brighter" (the tester asked for it, 04.12 18:51). A config of scheme 115 keeps every choice; the night goes to the
+# new level once, whatever it was (he had tried both of its neighbours).
+SCHEME = 116
+KEPT = ("lang", "trainer", "fg", "window", "guard", "extra", "variant")
+NIGHT_BETWEEN = 2
+
+
 def load_config() -> dict:
     try:
-        return json.loads(CONFIG.read_text())
+        cfg = json.loads(CONFIG.read_text())
     except (OSError, ValueError):
         return {}
+    if not isinstance(cfg, dict):
+        return {}
+    if cfg.get("scheme") == 115:
+        cfg["night"] = NIGHT_BETWEEN
+        cfg.pop("measure", None)
+        save_config(cfg)
+    elif cfg.get("scheme") != SCHEME:
+        cfg = {k: cfg[k] for k in KEPT if k in cfg}
+        save_config(cfg)
+    return cfg
 
 
 def save_config(cfg: dict) -> None:
+    cfg["scheme"] = SCHEME
     try:
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
         CONFIG.write_text(json.dumps(cfg, ensure_ascii=False, indent=1))
@@ -221,8 +351,11 @@ def last_game() -> dict:
         started = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S") if m else None
         e = re.search(r"elapsed_s=([\d.]+)", result)
         c = re.search(r"exit=(-?\d+)", result)
-        return analyse(run / "run.log", started, float(e.group(1)) if e else None,
+        info = analyse(run / "run.log", started, float(e.group(1)) if e else None,
                        c.group(1) if c else None, running=not result, logs=runs)
+        # (CGBJ-117) The build that game ran, from its own settings: the payload beside us may be a newer one.
+        b = re.search(r"^source_revision=(\S+)", (run / "settings.txt").read_text(errors="replace"), re.M)
+        return {**info, "build": b.group(1)} if b else info
     if KIND == "runsh":
         logs = ROOT / "local" / "run"
         plays = sorted(logs.glob("play-*.log"))
@@ -310,54 +443,114 @@ def summary_text(lang: str) -> str:
         lines.append(line)
     if info.get("guard"):
         lines.append(t["guard"].format(v=t["guard_ok"] if info["guard"] == "ok" else t["guard_bad"]))
-    lines += [f"{t['s_build']}: {build_id()}", f"{t['s_log']}: {info['log']}"]
+    lines += [f"{t['s_build']}: {info.get('build') or build_id()}", f"{t['s_log']}: {info['log']}"]
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- what Play runs
 
+# CGBJ-115: the rows always seen. key, title key, subtitle key, default index, choices: (label key, play-xmem.sh's
+# option, the same as settings for run.sh). The settings are those of play-xmem.sh's detail presets (upstream's
+# run.low.conf and run.medium.conf without their FSR and ray-tracing lines).
+QUALITY = [
+    ("q_smooth", "smooth", [
+        "VICTORY_LOD_SCALE=0.10", "VICTORY_SMALL_CULL=12.0", "VICTORY_VEHICLE_LOD_BIAS=2.5", "VICTORY_LOW_SHADOWS=768",
+        "VICTORY_SHADOW_CASCADES=1", "VICTORY_SHADOW_DIST=low", "VICTORY_GRASS_SHADOWS=0", "VICTORY_SHADOW_EXTRAS=0",
+        "VICTORY_LOW_VOLUMETRIC=1", "VICTORY_VOLUMETRIC_QUALITY=1", "VICTORY_TREE_QUALITY=1", "VICTORY_TREE_TESS=0",
+        "VICTORY_FOLIAGE_TIER=0", "VICTORY_TESS_LOW=1", "VICTORY_ITER_TIER=0", "VICTORY_WORLD_DIST_SCALE=0.35"]),
+    ("q_balanced", "balanced", [
+        "VICTORY_LOD_SCALE=0.35", "VICTORY_SMALL_CULL=5.0", "VICTORY_VEHICLE_LOD_BIAS=1.5", "VICTORY_LOW_SHADOWS=1024",
+        "VICTORY_SHADOW_CASCADES=2", "VICTORY_LOW_VOLUMETRIC=1", "VICTORY_VOLUMETRIC_QUALITY=2",
+        "VICTORY_TREE_QUALITY=2", "VICTORY_WORLD_DIST_SCALE=0.45"]),
+    ("q_pretty", "pretty", ["VICTORY_LOD_SCALE=0.7"]),
+]
+# The night's floor is our build's (VICTORY_AMBIENT_NIGHT, CGBJ-115): beside play-xmem.sh only.
+# (CGBJ-116) Four levels; the one between is the default.
+NIGHT = [("n_game", "night0", []), ("n_brighter", "night1", []), ("n_mid", "nightmid", []), ("n_much", "night2", [])]
+MAIN = [("quality", "quality", "quality_sub", 0, QUALITY), ("night", "night", "night_sub", NIGHT_BETWEEN, NIGHT)]
+MAIN_SWITCHES = [("fg", True), ("trainer", True)]
+# (CGBJ-116) One measured run for the micro-freezes (play-xmem.sh profile): a switch among the rows always seen, beside
+# play-xmem.sh only, that Play turns off again once it has started the game with it.
+MEASURE = "measure"
+
+# Inside "Для опытных". key, title key, subtitle key, choices: (label key or literal, settings); index 0 changes
+# nothing. "play:<option>" is an option of play-xmem.sh itself, so such rows are shown beside it only.
 ADVANCED = [
-    # key, title key, subtitle key, choices: (label key or literal, settings); index 0 is "default"
     ("console", "console", None, [("default", []), ("Series X", ["CONSOLE=series-x"]), ("Series S", ["CONSOLE=series-s"])]),
-    ("output", "output", None, [("default", [])] + [(s, [f"VICTORY_OUTPUT={s}"]) for s in
-                                                    ("1280x720", "1920x1080", "2560x1440", "3840x2160")]),
     ("scale", "scale", "scale_sub", [("default", [])] + [(f"{round(v * 100)}%", ["VICTORY_FSR_HOST=1", f"VICTORY_FFX_SCALE={v}"])
                                                           for v in (0.5, 0.67, 0.75, 1.0)]),
+    # CGBJ-120: the FSR upscaler's own sharpening, off in the title.
+    ("sharp", "sharp", "sharp_sub", [("sh_off", []), ("sh_soft", ["VICTORY_FSR_SHARPNESS=0.3"]),
+                                     ("sh_mid", ["VICTORY_FSR_SHARPNESS=0.6"]), ("sh_strong", ["VICTORY_FSR_SHARPNESS=1"])]),
+    ("output", "output", None, [("default", [])] + [(s, [f"VICTORY_OUTPUT={s}"]) for s in
+                                                    ("1280x720", "1920x1080", "2560x1440", "3840x2160")]),
     ("rt", "rt", "rt_sub", [("default", []), ("off", ["VICTORY_BVH_BUILDER=0"]), ("on", ["VICTORY_BVH_BUILDER=1"])]),
-    ("pages", "pages", "pages_sub", [("default", []), ("off", ["VICTORY_PAGES=0"]), ("on", ["VICTORY_PAGES=1"])]),
+    # CGBJ-115: the shader translation fix of CGBJ-114, from its own build (play-xmem.sh wave).
+    ("wave", "wave", "wave_sub", [("off", []), ("on", ["play:wave"])]),
+    ("pages", "pages", "pages_sub", [("default", []), ("off", ["VICTORY_PAGES=0"]), ("pg_all", ["VICTORY_PAGES=1"])]),
+    ("sync", "sync", None, [("sync_default", []), ("NTSync", ["play:ntsync"])]),
     ("panel", "panel", None, [("default", []), ("panel_full", ["VICTORY_PANEL=full"]),
                               ("panel_compact", ["VICTORY_PANEL=compact"]), ("panel_fps", ["VICTORY_PANEL=fps"]),
                               ("off", ["VICTORY_PANEL=off"])]),
+    # CGBJ-108/113: the diagnostics build of the same version, or the main one with the light measured; after `wave`,
+    # so that the diagnostics build is the one that runs when both are picked.
+    ("diag", "diag", "diag_sub", [("off", []), ("dg_stutter", ["play:diag"]), ("dg_light", ["play:lightprobe"])]),
+    # CGBJ-116: the title's own frame interval (play-xmem.sh pace30).
+    ("pace", "pace", "pace_sub", [("default", []), ("pace_30", ["play:pace30"])]),
+    # CGBJ-117: the title's own 32 blocks of frame memory in place of the 96 play-xmem.sh gives it (blocks32).
+    ("blocks", "blocks", "blocks_sub", [("blocks_96", []), ("blocks_32", ["play:blocks32"])]),
+    # CGBJ-118: its three defaults of play-xmem.sh, all on, or one or all of them as before (fgold, tightold, sendold).
+    ("new118", "new118", "new118_sub", [("n118_all", []), ("n118_fg", ["play:fgold"]), ("n118_tex", ["play:tightold"]),
+                                        ("n118_send", ["play:sendold"]),
+                                        ("n118_none", ["play:fgold", "play:tightold", "play:sendold"])]),
+    # CGBJ-119: the shaders read the records' places and ranges (play-xmem.sh's default), or as before (recordold).
+    ("new119", "new119", "new119_sub", [("n119_all", []), ("n119_record", ["play:recordold"])]),
+    # CGBJ-123: a submission's parts in one call to the queue (play-xmem.sh's default), or as before (partsold).
+    ("new123", "new123", "new123_sub", [("n123_on", []), ("n123_old", ["play:partsold"])]),
 ]
+BENCH_ONLY = {"wave", "sync", "diag", "pace", "blocks", "new118", "new119", "new123"}
+ADVANCED_SWITCHES = [("window", False), ("guard", True)]
 
-SWITCHES = [("trainer", True), ("fg", True), ("lod", False), ("window", False)]
+
+def picked(cfg: dict, key: str, default: int, choices: list) -> int:
+    """The index chosen for a row, within its choices."""
+    try:
+        i = int(cfg.get(key, default))
+    except (TypeError, ValueError):
+        return default
+    return i if 0 <= i < len(choices) else default
 
 
 def command(cfg: dict) -> list[str]:
     """The command Play runs, from the settings in `cfg`."""
-    sw = {k: cfg.get(k, d) for k, d in SWITCHES}
+    sw = {k: bool(cfg.get(k, d)) for k, d in MAIN_SWITCHES + ADVANCED_SWITCHES}
+    main = {key: choices[picked(cfg, key, default, choices)] for key, _t, _s, default, choices in MAIN}
     settings: list[str] = []
     for key, _t, _s, choices in ADVANCED:
-        i = int(cfg.get(key, 0))
-        if 0 < i < len(choices):
-            settings += choices[i][1]
+        if KIND == "bench" and key == "console":
+            continue
+        if KIND != "bench" and key in BENCH_ONLY:
+            continue
+        settings += choices[picked(cfg, key, 0, choices)][1]
     extra = [s for s in str(cfg.get("extra", "")).split() if SETTING.match(s)]
     if KIND == "bench":
-        opts = [o for k, o in (("trainer", "notrainer"), ("fg", "nofg")) if not sw[k]]
-        opts += [o for k, o in (("lod", "lod"), ("window", "window")) if sw[k]]
-        if not cfg.get("guard", True):
-            opts.append("noguard")
+        opts = [main["quality"][1], main["night"][1]]
+        opts += [o for k, o in (("trainer", "notrainer"), ("fg", "nofg"), ("guard", "noguard")) if not sw[k]]
+        if sw["window"]:
+            opts.append("window")
+        opts += [s.removeprefix("play:") for s in settings if s.startswith("play:")]
+        if cfg.get(MEASURE):
+            opts.append("profile")
         # play-xmem.sh takes VICTORY_X=value itself (console fixed to Series X there).
         script = "play-xmem-test.sh" if VARIANT["test"] and has_test() else "play-xmem.sh"
         return [str(ROOT / script), *opts, *[s for s in settings if s.startswith("VICTORY_")], *extra]
     args = []
     args.append("VICTORY_MODS=1" if sw["trainer"] else "VICTORY_MODS=0")
     args += (["VICTORY_FRAMEGEN=1", "VICTORY_FRAMEGEN_DIRECT=1", "VICTORY_FSR_HOST=1"] if sw["fg"] else ["VICTORY_FRAMEGEN=0"])
-    if sw["lod"]:
-        args.append("VICTORY_LOD_SCALE=0.6")
+    args += main["quality"][2]
     args.append("VICTORY_FULLSCREEN=0" if sw["window"] else "VICTORY_FULLSCREEN=1")
-    args.append("VICTORY_RANGE_GUARD=1" if cfg.get("guard", True) else "VICTORY_RANGE_GUARD=0")
-    return [str(ROOT / "run.sh"), "play", *args, *settings, *extra]
+    args.append("VICTORY_RANGE_GUARD=1" if sw["guard"] else "VICTORY_RANGE_GUARD=0")
+    return [str(ROOT / "run.sh"), "play", *args, *[s for s in settings if not s.startswith("play:")], *extra]
 
 
 def terminal(script: str) -> list[str]:
@@ -534,7 +727,7 @@ def window_main(selftest: bool) -> int:
             g.add(self.play)
             page.add(g)
 
-            # Switches.
+            # The rows always seen (CGBJ-115): graphics, night, frame generation, the trainer.
             g = Adw.PreferencesGroup(title=t["options"], description=t["options_desc"])
             if has_test():
                 row = Adw.ComboRow(title=t["variant"], subtitle=t["variant_sub"],
@@ -542,44 +735,61 @@ def window_main(selftest: bool) -> int:
                 row.set_selected(1 if VARIANT["test"] else 0)
                 row.connect("notify::selected", self.on_variant)
                 g.add(row)
-            for key, default in SWITCHES:
+            for key, title, sub, default, choices in MAIN:
+                if key == "night" and KIND != "bench":
+                    continue
+                row = Adw.ComboRow(title=t[title], subtitle=t[sub],
+                                   model=Gtk.StringList.new([t[c[0]] for c in choices]))
+                row.set_selected(picked(self.cfg, key, default, choices))
+                row.connect("notify::selected", self.on_combo, key)
+                g.add(row)
+            for key, default in MAIN_SWITCHES + ([(MEASURE, False)] if KIND == "bench" else []):
                 row = Adw.SwitchRow(title=t[key], subtitle=t[f"{key}_sub"])
                 row.set_active(bool(self.cfg.get(key, default)))
                 row.connect("notify::active", self.on_switch, key)
                 g.add(row)
             page.add(g)
 
-            # Advanced.
-            g = Adw.PreferencesGroup(title=t["advanced"], description=t["advanced_desc"])
+            # Everything else, folded (GTA6_LAUNCHER_EXPAND=1 opens it: screenshots).
+            g = Adw.PreferencesGroup()
+            more = Adw.ExpanderRow(title=t["advanced"], subtitle=t["advanced_desc"])
+            more.set_expanded(os.environ.get("GTA6_LAUNCHER_EXPAND") == "1")
+            g.add(more)
+            window = Adw.SwitchRow(title=t["window"], subtitle=t["window_sub"])
+            window.set_active(bool(self.cfg.get("window", False)))
+            window.connect("notify::active", self.on_switch, "window")
+            more.add_row(window)
             for key, title, sub, choices in ADVANCED:
                 if key == "console" and KIND == "bench":
+                    continue
+                if key in BENCH_ONLY and KIND != "bench":
                     continue
                 labels = [t.get(c[0], c[0]) for c in choices]
                 row = Adw.ComboRow(title=t[title], model=Gtk.StringList.new(labels))
                 if sub:
                     row.set_subtitle(t[sub])
-                row.set_selected(min(int(self.cfg.get(key, 0)), len(choices) - 1))
+                row.set_selected(picked(self.cfg, key, 0, choices))
                 row.connect("notify::selected", self.on_combo, key)
-                g.add(row)
+                more.add_row(row)
             guard = Adw.SwitchRow(title=t["guard_row"], subtitle=t["guard_row_sub"])
             guard.set_active(bool(self.cfg.get("guard", True)))
             guard.connect("notify::active", self.on_switch, "guard")
-            g.add(guard)
+            more.add_row(guard)
             self.extra = Adw.EntryRow(title=t["extra"], show_apply_button=True)
             self.extra.set_text(str(self.cfg.get("extra", "")))
             self.extra.set_tooltip_text(t["extra_hint"])
             self.extra.connect("apply", self.on_extra)
-            g.add(self.extra)
+            more.add_row(self.extra)
             if KIND == "runsh":
                 gd = run_conf_game()
                 row = Adw.ActionRow(title=t["game_dir"], subtitle=str(gd) if gd else t["game_dir_none"])
                 btn = Gtk.Button(label=t["choose"], valign=Gtk.Align.CENTER)
                 btn.connect("clicked", self.on_choose_game, row)
                 row.add_suffix(btn)
-                g.add(row)
+                more.add_row(row)
             reset = Adw.ButtonRow(title=t["reset"])
             reset.connect("activated", self.on_reset)
-            g.add(reset)
+            more.add_row(reset)
             page.add(g)
 
             # Logs.
@@ -692,6 +902,9 @@ def window_main(selftest: bool) -> int:
             script = (f"cd {shlex.quote(str(ROOT))}; {play}; echo; echo '──────── {t['result']} ────────'; {me}; "
                       f"echo; read -r -p {shlex.quote(t['close'] + ' ')} _")
             subprocess.Popen(terminal(script), start_new_session=True)
+            # (CGBJ-116) The measured run is one run: the next Play is an ordinary one.
+            if self.cfg.pop(MEASURE, None):
+                save_config(self.cfg)
             self.quit()
 
         def open_log(self, _row):

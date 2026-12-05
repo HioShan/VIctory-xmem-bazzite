@@ -246,6 +246,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
             "FidelityFX: the SDK offers this adapter no FSR 4.1.2; FSR 3.1 is used in its place (its picture differs from 4's)"
         );
     }
+    victory_gpu::external::set_upscaler_version(version.clone());
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
     Ok(())
 }
@@ -425,10 +426,113 @@ fn host_state(state: u32) -> Option<u32> {
     })
 }
 
+/// The upscaler's own exposure, a creation flag the title sets.
+const AUTO_EXPOSURE: u32 = 0x20;
+
+/// `VICTORY_FSR_AUTO_EXPOSURE=0`: the host's upscaler is made without its own
+/// exposure, which the title asks for. FSR 4's INT8 build (RDNA 3) works its
+/// input out with it and the shade comes out at about half its brightness;
+/// without it, at 1 (or the pre-exposure below), it comes out at 80-90%.
+fn without_auto_exposure() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_AUTO_EXPOSURE").unwrap_or_default();
+        match set.trim() {
+            "0" => {
+                tracing::info!("FidelityFX: the upscaler is made without its own exposure");
+                true
+            }
+            "" | "1" => false,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "VICTORY_FSR_AUTO_EXPOSURE ignored: only 0 turns the upscaler's own exposure off"
+                );
+                false
+            }
+        }
+    })
+}
+
+/// `VICTORY_FSR_PRE_EXPOSURE=<value>`: the pre-exposure every upscaling
+/// tells the host, in place of the title's (it sends 1). The upscaler divides its
+/// input by it and multiplies its output by it again, so the picture keeps
+/// its level; below 1 it works on brighter values, which FSR 4's INT8 build
+/// keeps more of in the shade (0.25 with `VICTORY_FSR_AUTO_EXPOSURE=0`: the
+/// shade as without FSR).
+fn pre_exposure() -> Option<f32> {
+    static PRE: OnceLock<Option<f32>> = OnceLock::new();
+    *PRE.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_PRE_EXPOSURE").unwrap_or_default();
+        let set = set.trim();
+        if set.is_empty() {
+            return None;
+        }
+        let pre = set
+            .parse::<f32>()
+            .ok()
+            .filter(|pre| pre.is_finite() && *pre > 0.0);
+        match pre {
+            Some(pre) => tracing::info!(pre, "FidelityFX: pre-exposure set"),
+            None => tracing::warn!(
+                value = set,
+                "VICTORY_FSR_PRE_EXPOSURE ignored: it takes a number above 0 (0 does not turn it off); the title's own is kept"
+            ),
+        }
+        pre
+    })
+}
+
+/// `VICTORY_FSR_SHARPNESS=<0 to 1>`: every upscaling sharpens its output this
+/// much (the upscaler's own sharpening, on), in place of what the title asks
+/// for (said once in the log). Unset or not a number from 0 to 1: the
+/// title's. Claude Opus 5.5, CGBJ-120.
+fn sharpness() -> Option<f32> {
+    static SHARPNESS: OnceLock<Option<f32>> = OnceLock::new();
+    *SHARPNESS.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_SHARPNESS").unwrap_or_default();
+        sharpness_of(&set)
+    })
+}
+
+fn sharpness_of(set: &str) -> Option<f32> {
+    let set = set.trim();
+    if set.is_empty() {
+        return None;
+    }
+    let sharpness = set
+        .parse::<f32>()
+        .ok()
+        .filter(|s| (0.0..=1.0).contains(s));
+    match sharpness {
+        Some(sharpness) => tracing::info!(sharpness, "FidelityFX: sharpening set"),
+        None => tracing::warn!(
+            value = set,
+            "VICTORY_FSR_SHARPNESS ignored: it takes a number from 0 to 1; the title's sharpening is kept"
+        ),
+    }
+    sharpness
+}
+
+#[cfg(test)]
+mod sharpness_tests {
+    #[test]
+    fn sharpness_takes_zero_to_one_only() {
+        assert_eq!(super::sharpness_of(""), None);
+        assert_eq!(super::sharpness_of(" 0.4 "), Some(0.4));
+        assert_eq!(super::sharpness_of("0"), Some(0.0));
+        assert_eq!(super::sharpness_of("1"), Some(1.0));
+        assert_eq!(super::sharpness_of("1.5"), None);
+        assert_eq!(super::sharpness_of("-0.1"), None);
+        assert_eq!(super::sharpness_of("NaN"), None);
+        assert_eq!(super::sharpness_of("sharp"), None);
+    }
+}
+
 extern "C" fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
-    memory: *const c_void,
+    _memory: *const c_void,
 ) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
@@ -448,6 +552,9 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
+    if without_auto_exposure() {
+        upscale.flags &= !AUTO_EXPOSURE;
+    }
     let mut backend = Box::new(Backend {
         header: Header {
             kind: HOST_BACKEND,
@@ -465,7 +572,7 @@ extern "C" fn ffxCreateContext(
     });
     backend.header.next = &raw mut requested.header;
     // SAFETY: a PC chain; the title's later descriptions live for the call.
-    let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
+    let code = unsafe { (host.create)(context, &mut upscale.header, null()) };
     if code != OK {
         tracing::error!(code, render = ?upscale.max_render, output = ?upscale.max_output, flags = format_args!("{:#x}", upscale.flags), "FidelityFX: the host refused the title's upscaler");
         return code;
@@ -494,7 +601,7 @@ extern "C" fn ffxCreateContext(
             "FidelityFX created a different provider than the one requested"
         );
         // SAFETY: the PC provider just created the context with this allocator.
-        unsafe { (host.destroy)(context, memory) };
+        unsafe { (host.destroy)(context, null()) };
         return NO_PROVIDER;
     }
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
@@ -527,7 +634,7 @@ extern "C" fn ffxCreateContext(
     OK
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_void) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -549,7 +656,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     // The guest releases a context after submitting its frames. The host
     // may still be executing their lists, even after guest Execute returns.
     victory_gpu::external::finish_submitted();
-    let code = unsafe { (host.destroy)(context, memory) };
+    let code = unsafe { (host.destroy)(context, null()) };
     if code == OK {
         *live = false;
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -746,6 +853,28 @@ fn record_dispatch(
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
+    if let Some(pre) = pre_exposure() {
+        dispatch.settings[3] = pre.to_bits();
+    }
+    // The title's own sharpening, said the first times it changes (Claude
+    // Opus 5.5, CGBJ-120: nothing logged it before).
+    {
+        static SEEN: std::sync::Mutex<Vec<[u32; 2]>> = std::sync::Mutex::new(Vec::new());
+        let own = [dispatch.settings[0], dispatch.settings[1]];
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 4 && !seen.contains(&own) {
+            seen.push(own);
+            tracing::info!(
+                enabled = own[0] & 0xff != 0,
+                sharpness = f32::from_bits(own[1]),
+                "FidelityFX: the title's sharpening"
+            );
+        }
+    }
+    if let Some(sharpness) = sharpness() {
+        dispatch.settings[0] = 1;
+        dispatch.settings[1] = sharpness.to_bits();
+    }
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
@@ -795,6 +924,8 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                pre_exposure = f32::from_bits(dispatch.settings[3]),
+                flags = format_args!("{:#x}", ctx.creation.description.flags),
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
     } else {

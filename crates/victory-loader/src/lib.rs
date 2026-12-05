@@ -30,22 +30,35 @@ mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod detail;
+pub mod dualsense;
+// Claude Fable 5.2, CGBJ-117: more blocks of the title's frame memory.
+pub mod frame_blocks;
 pub mod frame_rate;
+pub mod haptics;
 pub mod keyboard_events;
+pub mod memory_budget;
+pub mod pad_effects;
 pub mod prepare;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod profile;
 pub(crate) mod publish;
+pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
 #[cfg(windows)]
 mod stacks;
+#[cfg(windows)]
+mod walk;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
 mod tls;
+#[cfg(windows)]
+mod ps5_rumble;
+#[cfg(windows)]
+mod vehicle_notch;
 #[cfg(windows)]
 mod windows;
 
@@ -57,8 +70,10 @@ pub use crash::{
     report_unhandled,
 };
 pub use prepare::{PrepareError, PreparedImage, prepare};
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use profile::profile_on_schedule;
+#[cfg(windows)]
+pub use walk::{walk_faults, walk_guard_holds};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(windows)]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};

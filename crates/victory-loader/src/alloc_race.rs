@@ -41,7 +41,7 @@ const LOCK: usize = 0x76b8e70;
 const TAKE: usize = 0x4b40;
 const DROP: usize = 0x4d9dab0;
 
-pub(crate) fn on() -> bool {
+pub fn on() -> bool {
     std::env::var_os("VICTORY_ALLOC_LOCK").is_none_or(|v| v != "0")
 }
 

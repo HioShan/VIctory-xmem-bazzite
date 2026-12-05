@@ -1540,11 +1540,20 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
 }
 
 fn open_touched(at: usize, make: bool) -> (usize, std::time::Duration, bool) {
+    open_claimed(at, make, true)
+}
+
+/// [`open_touched`]; `fault`: counted as a fault of the title's (renderer
+/// port #6's counts, and the block noted opened for [`Guards::opened`]),
+/// which our own writes ([`open_streamed`]) are not, as [`open`] counts none.
+fn open_claimed(at: usize, make: bool, fault: bool) -> (usize, std::time::Duration, bool) {
     let block = at / BLOCK;
     let began = crate::clock::Instant::now();
     let g = guards_shared();
     let waited = began.elapsed();
-    port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
+    if fault {
+        port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
+    }
     let mut views: Vec<usize> = vec![block];
     let mut made = false;
     loop {
@@ -1576,12 +1585,50 @@ fn open_touched(at: usize, make: bool) -> (usize, std::time::Duration, bool) {
             None
         };
         let opened = open_given(&g, at, at + 1, given.as_deref());
-        if opened != 0 {
+        if opened != 0 && fault {
             g.opened(block);
             port6_count(P6_FAULTS, 1);
         }
         return (opened, waited, made);
     }
+}
+
+/// Author: Claude Opus 5.5, CGBJ-112. Whether [`writing`] opens its blocks
+/// one at a time with the guards' lock shared ([`open_streamed`];
+/// `VICTORY_STREAM_SHARED=1`, off by default).
+fn stream_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_STREAM_SHARED");
+        tracing::info!(
+            on,
+            "watch: our writes into title memory (streamed reads) open guarded blocks with the \
+             guards' lock shared, a block at a time as a fault does (VICTORY_STREAM_SHARED)"
+        );
+        on
+    })
+}
+
+/// Author: Claude Opus 5.5, CGBJ-112. [`writing`]'s guarded blocks in
+/// `[first, last)`, opened as a fault opens one ([`open_claimed`]): the lock
+/// shared and the claims of each block's views waited for, so that the
+/// renderer's askings and the title's faults go on beside a streamed read
+/// instead of waiting for the lock whole while its blocks' protections
+/// change. How many were opened; the lock's waits are counted with the
+/// guards' others.
+fn open_streamed(first: usize, last: usize) -> usize {
+    let mut opened = 0;
+    for block in first..last {
+        if !PROTECTED.any(block, block + 1) {
+            continue;
+        }
+        let (n, waited, _) = open_claimed(block * BLOCK, false, false);
+        #[cfg(feature = "diagnostics")]
+        tally(7, waited.as_nanos() as u64);
+        let _ = waited;
+        opened += n;
+    }
+    opened
 }
 
 fn touched(at: usize, rip: usize) -> bool {
@@ -2147,10 +2194,17 @@ fn guard_shared(
     came: &[(usize, bool)],
     rest: std::time::Duration,
 ) -> Vec<usize> {
-    if !came.is_empty() {
+    // A remap brings its blocks at once, and a thousand of them walked under
+    // the lock alone freezes every thread that faults meanwhile: one hold of
+    // 167 ms was measured with a whole remap under it. Taken in parts, so a
+    // fault waits for a part and not for the whole (the sets change no
+    // block's protection, and a block is only touched by the thread mapping
+    // it, so parts may be taken apart).
+    const PER_HOLD: usize = 256;
+    for part in came.chunks(PER_HOLD) {
         // (Changes no block's protection: the sets of what is where.)
         let mut g = guards_timed();
-        for &(block, view) in came {
+        for &(block, view) in part {
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
             }
@@ -2507,17 +2561,19 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                     .map(|p| p / BLOCK)
                     .collect(),
             };
+            #[cfg(feature = "diagnostics")]
+            let mut opened = 0u64;
             for other in others {
+                #[cfg(feature = "diagnostics")]
+                if g.clean.contains(other) {
+                    opened += 1;
+                }
                 g.clean.remove(other);
                 PUBLISHED.clear(other);
-                continue;
             }
+            #[cfg(feature = "diagnostics")]
+            ALIASES[1].fetch_add(opened, std::sync::atomic::Ordering::Relaxed);
         }
-        #[cfg(feature = "diagnostics")]
-        ALIASES[1].fetch_add(
-            (blocks.len() - here) as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
     }
     unguard(g, &blocks);
     here
@@ -2567,8 +2623,12 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if PROTECTED.any(at / BLOCK, last) {
-        let g = guards_timed();
-        let opened = open(&g, at, at.saturating_add(len));
+        let opened = if stream_shared() {
+            open_streamed(at / BLOCK, last)
+        } else {
+            let g = guards_timed();
+            open(&g, at, at.saturating_add(len))
+        };
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);

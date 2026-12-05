@@ -5,6 +5,8 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod probe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -37,6 +39,16 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     NodeProbe,
+    /// (Internal) Tries the sampling profile (`VICTORY_PROFILE`) on this
+    /// host with threads of its own; no title. (CGBJ-116)
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ProfileProbe,
+    /// (Internal) Tries the change of `VICTORY_FRAME_BLOCKS` on a title's
+    /// file; the title is not run. (CGBJ-117)
+    #[cfg(windows)]
+    #[command(hide = true)]
+    FrameBlocksProbe { file: PathBuf },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -128,7 +140,8 @@ enum Command {
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Processes at once (default: VICTORY_WARM_JOBS, otherwise half
+        /// the logical cores, at most 16 and limited by memory).
         #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.
@@ -261,6 +274,10 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         #[cfg(windows)]
         Command::NodeProbe => std::process::exit(victory_hle::node_probe()),
+        #[cfg(windows)]
+        Command::ProfileProbe => probe::run(),
+        #[cfg(windows)]
+        Command::FrameBlocksProbe { file } => probe::frame_blocks(&file),
     }
 }
 

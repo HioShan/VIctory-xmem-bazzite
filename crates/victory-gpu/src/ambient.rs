@@ -39,6 +39,20 @@
 //! holds the sky's light everywhere, and the dust and smoke of a room show
 //! as white specks and a pale veil. `VICTORY_AMBIENT_ALPHA` bounds that
 //! volume as the air's, right after the program that writes it.
+//!
+//! Two switches, off by default (CGBJ-113, for dark rooms lit by small lamps
+//! and matte cloth that shines): `VICTORY_AMBIENT_KEEP_WHOLE=<cap>` counts
+//! every texel of the surfaces' light, not 25 points of each cell
+//! ([`keep_whole`]); `VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH=1` lets the
+//! reflections' stand-in read the depth as it is once the frame's depth is
+//! whole ([`kept_depth`], after readmet3xt-lab/foxhound #233).
+//!
+//! `VICTORY_AMBIENT_NIGHT=<level>` (unset or 0: off; CGBJ-115, for nights
+//! that stay too dark where no lamp reaches): the light written is at least
+//! that level on the screen, whatever the estimate found ([`night`]). The
+//! level is taken through the title's own exposure (`crate::lightprobe`
+//! reads it a few frames late), and counts in full only once the exposure
+//! says it is night, so the day is as it was.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -321,6 +335,142 @@ fn reflect_see_through() -> bool {
     *SET.get_or_init(|| std::env::var_os("VICTORY_REFLECT_SEE_THROUGH").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_AMBIENT_KEEP_WHOLE=<cap>` (unset or 0: off, the 25 points as
+/// before; CGBJ-113): the keep averages every texel of a cell of the light
+/// visible surfaces send out, and bounds the cell's mean luminance at `cap`
+/// (20 is the bound each point had) instead of bounding each point.
+///
+/// With 25 points of a cell's 120 or so texels, a small lamp (a bedside
+/// lamp, a television, a strip of light: a few texels) counts only in the
+/// frames a point lands on it, and then for no more than 20 however bright
+/// it is. In a dark room lit by such lamps the estimate is then near
+/// nothing, and it jumps as the camera turns (#246, #353). The whole cell
+/// counts each lamp by its share of the cell, in every frame; the cap still
+/// keeps a cell of sun glints or sky from lighting everything.
+fn keep_whole() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let cap = keep_whole_from(&std::env::var("VICTORY_AMBIENT_KEEP_WHOLE").unwrap_or_default());
+        if cap > 0.0 {
+            tracing::info!(
+                cap,
+                "the stand-in keeps every texel of the surfaces' light, a cell's mean bounded (VICTORY_AMBIENT_KEEP_WHOLE)"
+            );
+        }
+        cap
+    })
+}
+
+/// [`keep_whole`] from its setting: a finite bound over 0, else 0 (off).
+/// `VICTORY_AMBIENT_NIGHT=<level>` (unset, 0 or `off`: off; CGBJ-115): at
+/// night the diffuse light the resolve leaves is at least this level as the
+/// screen shows it (the light times the title's exposure).
+///
+/// Why: run 20261204-172619 (a night in the city, the light probe on) has
+/// the light written at 0.003..0.008 times the exposure while the picture's
+/// average is 0.03..0.05: what no lamp reaches is five stops under the
+/// picture's middle, black on a screen. With 0.02 it is under three stops
+/// below, with 0.04 under two.
+///
+/// A least and not a share of the estimate: the estimate feeds on what the
+/// surfaces send out, so a share over 1 grows by itself in a bright room; a
+/// floor that follows the exposure only cannot.
+fn night() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let level = night_from(&std::env::var("VICTORY_AMBIENT_NIGHT").unwrap_or_default());
+        if level > 0.0 {
+            tracing::info!(
+                level,
+                "the indirect light has a floor at night (VICTORY_AMBIENT_NIGHT)"
+            );
+        }
+        level
+    })
+}
+
+/// The most [`night`] takes: a fifth of the screen's range is day already.
+const NIGHT_MOST: f32 = 0.2;
+
+fn night_from(set: &str) -> f32 {
+    set.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.min(NIGHT_MOST))
+}
+
+/// Whether the title's exposure is wanted from the light probe: the floor is
+/// asked for and the stand-in is set (whether rays are traced is not looked
+/// at here: shaders are made under other locks).
+pub(crate) fn night_on() -> bool {
+    night() > 0.0 && set() != Set::Off
+}
+
+/// The exposure's stops (log2) from which the floor begins to count, and
+/// from which it counts in full. The title holds the day at -5.5 and under;
+/// the night of run 20261204-172619 is between -3.2 and +0.5.
+const NIGHT_STOPS: (f32, f32) = (-4.8, -3.3);
+
+/// The floor in the light's own units for a level on the screen and the
+/// title's exposure (none read yet: no floor).
+fn night_floor(level: f32, exposure: Option<f32>) -> f32 {
+    let Some(exposure) = exposure.filter(|e| e.is_finite() && *e > 0.0) else {
+        return 0.0;
+    };
+    if level <= 0.0 {
+        return 0.0;
+    }
+    let (from, full) = NIGHT_STOPS;
+    let t = ((exposure.log2() - from) / (full - from)).clamp(0.0, 1.0);
+    let share = t * t * (3.0 - 2.0 * t);
+    level * share / exposure
+}
+
+fn keep_whole_from(set: &str) -> f32 {
+    set.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+/// `VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH=1` (off by default; CGBJ-113, after
+/// readmet3xt-lab/foxhound #233): the reflections' stand-in ([`Role::Miss`])
+/// reads, beside the depth bound where the screen-space hits are resolved,
+/// the scene's depth as the diffuse stand-in kept it right after the resolve
+/// of the frame before (`keep_depth`), and takes the nearer of the two.
+///
+/// The reflections are traced while the frame's depth is still being drawn.
+/// Where geometry drawn later (cloth, skinned meshes) covers a window or
+/// anything far, the depth there still says sky: the stand-in leaves those
+/// texels alone and they keep the sky's light from the cube maps, 100 to
+/// 1000 times the room's. A matte bedspread before a window then shines as
+/// if glossy, with white specks (X21, 01.12), and eyes glow white (foxhound).
+/// The resolve runs once the depth is whole.
+fn kept_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "the reflections' stand-in reads the depth kept after the resolve too (VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH)"
+            );
+        }
+        on
+    })
+}
+
+/// Bytes of the depth kept for [`kept_depth`]: a float a texel, up to
+/// 2560x1440 (a larger depth is not kept, and the reflections read their
+/// own alone, as before).
+const DEPTH_BYTES: u64 = 2560 * 1440 * 4;
+
+/// The depth kept: its size (width in the upper half; 0: none yet) and the
+/// frame it was kept in.
+static DEPTH_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEPTH_KEPT_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn specular() -> Option<(f32, f32)> {
     static SET: OnceLock<Option<(f32, f32)>> = OnceLock::new();
     if crate::pipeline::builder_runs() {
@@ -454,7 +604,11 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#if KEPT_DEPTH
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+#else
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#endif
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -466,8 +620,19 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float least;
     float filter;
+    // `VICTORY_AMBIENT_KEEP_WHOLE` (0: the 25 points), and whether the
+    // depth kept is read too (`VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH`).
+    float keep_cap; uint kept;
+    // `VICTORY_AMBIENT_NIGHT`: the least the resolve's light is, in the
+    // light's own units (0: none).
+    float night;
 };
 Texture2D<float> depth : register(t0);
+#if KEPT_DEPTH
+// The scene's depth as the resolve last read it, a row after a row
+// (`keep_depth`); read too where `kept` says so.
+RWStructuredBuffer<float> depths : register(u4);
+#endif
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
 RWStructuredBuffer<float4> cells : register(u1);
@@ -480,7 +645,14 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    int2 q = clamp(p, int2(0, 0), int2(size) - 1);
+    float d = depth.Load(int3(q, 0));
+#if KEPT_DEPTH
+    // With the depth kept, the nearer of the two: what is drawn before the
+    // reflections are traced is where it is now, what is drawn after them
+    // where it was a frame ago.
+    if (kept != 0) d = max(d, depths[uint(q.y) * width + uint(q.x)]);
+#endif
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
@@ -494,6 +666,21 @@ void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
+    if (keep_cap > 0.0) {
+        // Every texel of the cell; its mean, not each texel, bounded.
+        uint2 lo = uint2(float2(at.xy) * float2(w, h) / float2(CX, CY));
+        uint2 hi = min(max(uint2(float2(at.xy + 1) * float2(w, h) / float2(CX, CY)), lo + 1), uint2(w, h));
+        float n = 0.0;
+        for (uint ty = lo.y; ty < hi.y; ty++) for (uint tx = lo.x; tx < hi.x; tx++) {
+            float3 t = max(radiance[uint2(tx, ty)], 0.0);
+            sum += any(isnan(t)) || any(isinf(t)) ? 0.0 : t;
+            n += 1.0;
+        }
+        sum /= max(n, 1.0);
+        sum /= max(1.0, dot(sum, LUMA) / keep_cap);
+        cells[at.y * CX + at.x] = float4(sum, 1.0);
+        return;
+    }
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
@@ -518,6 +705,17 @@ void mean() {
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+}
+#endif
+
+#if defined(KEEPDEPTH) && KEPT_DEPTH
+// The depth kept for the reflections' stand-in (`kept_depth`), right after
+// the resolve: by then the frame's depth is whole.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void keep_depth(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    depths[at.y * width + at.x] = depth.Load(int3(at.xy, 0));
 }
 #endif
 
@@ -779,6 +977,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found * least);
+    // The night's floor: a least, not a sum, so that the title's history of
+    // the frames before cannot pile it up. A little cool, as a night sky is;
+    // creases stay dark.
+    if (night > 0.0) written = max(written, float3(0.86, 0.93, 1.0) * (night * open));
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -809,6 +1011,8 @@ struct Pass {
     hold: ID3D12PipelineState,
     hold_f: ID3D12PipelineState,
     reflection: Option<ID3D12PipelineState>,
+    /// [`kept_depth`]: the pass that keeps the depth, and where.
+    keep_depth: Option<(ID3D12PipelineState, ID3D12Resource)>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
@@ -821,6 +1025,7 @@ unsafe impl Sync for Pass {}
 fn make(
     device: &ID3D12Device,
     buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+    kept: bool,
 ) -> windows::core::Result<Pass> {
     let filter_blue = u32::from(blue_filter());
     if filter_blue != 0 {
@@ -831,7 +1036,10 @@ fn make(
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define FILTER_BLUE {filter_blue}\n{SOURCE}"),
+            &format!(
+                "#define {part}\n#define FILTER_BLUE {filter_blue}\n#define KEPT_DEPTH {}\n{SOURCE}",
+                u32::from(kept)
+            ),
             entry,
             s!("cs_5_1"),
         )?;
@@ -865,6 +1073,11 @@ fn make(
             .ok()
     });
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    let keep_depth = if kept {
+        Some((pipeline("KEEPDEPTH", s!("keep_depth"))?, made(DEPTH_BYTES)?))
+    } else {
+        None
+    };
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
@@ -876,6 +1089,7 @@ fn make(
         hold,
         hold_f,
         reflection,
+        keep_depth,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -886,7 +1100,7 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        make(&host.device, |bytes| host.uav_buffer(bytes), kept_depth())
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
@@ -988,9 +1202,39 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     list.keep(&pass.stats);
+    if let Some((_, depths)) = &pass.keep_depth {
+        list.keep(depths);
+    }
+    let size_word = u64::from(views.depth_size[0]) << 32 | u64::from(views.depth_size[1]);
+    // The depth kept, if it is of this size and of this frame or the two
+    // before (`kept_depth`).
+    let kept = role == Role::Miss
+        && pass.keep_depth.is_some()
+        && {
+            let held = DEPTH_KEPT.load(Ordering::Relaxed);
+            let fresh =
+                crate::frame::current().wrapping_sub(DEPTH_KEPT_IN.load(Ordering::Relaxed)) <= 2;
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let told = |bit: u32| TOLD.fetch_or(bit, Ordering::Relaxed) & bit == 0;
+            if held == size_word && fresh {
+                if told(1) {
+                    tracing::info!(size = ?views.depth_size, "the reflections' stand-in reads the depth kept (VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH)");
+                }
+                true
+            } else {
+                if held != 0 && held != size_word && told(2) {
+                    tracing::warn!(
+                        kept = ?[(held >> 32) as u32, held as u32],
+                        asked = ?views.depth_size,
+                        "the depth kept is of another size than the reflections' depth: not read (VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH)"
+                    );
+                }
+                false
+            }
+        };
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 17];
+    let mut words = [0u32; 20];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1011,6 +1255,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     words[16] = filter().to_bits();
+    words[17] = keep_whole().to_bits();
+    words[18] = u32::from(kept);
+    if role == Role::Resolve && constant == 0.0 {
+        words[19] = night_floor(night(), crate::lightprobe::exposure()).to_bits();
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1018,12 +1267,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+        if let Some((_, depths)) = &pass.keep_depth {
+            l.SetComputeRootUnorderedAccessView(6, depths.GetGPUVirtualAddress());
+        }
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -1069,6 +1321,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     views.size[1].div_ceil(8),
                     1,
                 );
+                // The frame's depth is whole by now: kept for the next
+                // reflections (`kept_depth`).
+                let [w, h] = views.depth_size;
+                if let Some((keep, _)) = &pass.keep_depth
+                    && u64::from(w) * u64::from(h) * 4 <= DEPTH_BYTES
+                {
+                    run(keep, w.div_ceil(8), h.div_ceil(8), 1);
+                    DEPTH_KEPT.store(size_word, Ordering::Relaxed);
+                    DEPTH_KEPT_IN.store(crate::frame::current(), Ordering::Relaxed);
+                }
             }
         }
     }
@@ -1140,6 +1402,49 @@ mod tests {
     }
 
     #[test]
+    fn night_setting() {
+        assert_eq!(night_from(""), 0.0);
+        assert_eq!(night_from("off"), 0.0);
+        assert_eq!(night_from("0"), 0.0);
+        assert_eq!(night_from("-1"), 0.0);
+        assert_eq!(night_from("nan"), 0.0);
+        assert_eq!(night_from(" 0.02 "), 0.02);
+        assert_eq!(night_from("3"), NIGHT_MOST);
+    }
+
+    #[test]
+    fn the_night_floor() {
+        // No exposure read yet, or none asked for: no floor.
+        assert_eq!(night_floor(0.02, None), 0.0);
+        assert_eq!(night_floor(0.02, Some(0.0)), 0.0);
+        assert_eq!(night_floor(0.02, Some(f32::NAN)), 0.0);
+        assert_eq!(night_floor(0.0, Some(0.2)), 0.0);
+        // The day (the title holds -5.5 stops): none.
+        assert_eq!(night_floor(0.02, Some(2f32.powf(-5.5))), 0.0);
+        assert_eq!(night_floor(0.02, Some(2f32.powf(-4.8))), 0.0);
+        // The night: the level on the screen whatever the exposure is.
+        for stops in [-3.3f32, -2.0, 0.0, 0.53] {
+            let e = 2f32.powf(stops);
+            let floor = night_floor(0.02, Some(e));
+            assert!((floor * e - 0.02).abs() < 1e-6, "{stops}: {floor}");
+        }
+        // Between: part of it, more as it darkens.
+        let dusk = night_floor(0.02, Some(2f32.powf(-4.05))) * 2f32.powf(-4.05);
+        assert!(dusk > 0.005 && dusk < 0.015, "{dusk}");
+    }
+
+    #[test]
+    fn keep_whole_setting() {
+        assert_eq!(keep_whole_from(""), 0.0);
+        assert_eq!(keep_whole_from("0"), 0.0);
+        assert_eq!(keep_whole_from("-5"), 0.0);
+        assert_eq!(keep_whole_from("nan"), 0.0);
+        assert_eq!(keep_whole_from("off"), 0.0);
+        assert_eq!(keep_whole_from(" 20 "), 20.0);
+        assert_eq!(keep_whole_from("60"), 60.0);
+    }
+
+    #[test]
     fn alpha_setting() {
         assert_eq!(alpha_from(""), 0.0);
         assert_eq!(alpha_from("0"), 0.0);
@@ -1179,6 +1484,20 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        let plain = make(&host.device, |bytes| host.uav_buffer(bytes), false).expect("the passes");
+        // The reflections' pass is left out with a warning in a run if it
+        // does not compile: here that fails (CGBJ-115).
+        assert!(
+            specular().is_none() || plain.reflection.is_some(),
+            "the reflections' pass"
+        );
+        // With the depth kept (`VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH=1`): its
+        // pass, buffer and the root signature's extra view.
+        let kept = make(&host.device, |bytes| host.uav_buffer(bytes), true)
+            .expect("the passes with the depth kept");
+        assert!(
+            specular().is_none() || kept.reflection.is_some(),
+            "the reflections' pass with the depth kept"
+        );
     }
 }

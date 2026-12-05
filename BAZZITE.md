@@ -1,7 +1,7 @@
 # xmem on Bazzite with an RX 9070 XT — the `bazzite` branch
 
-This branch is [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (`main` at `97c995c`, merged in on
-3 December, plus two later upstream changes picked on 4 December; before that `6dbc3e7` and `37bb30f`) with the changes below. Several rows below were upstream PRs we carried and that
+This branch is [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (`main` at `b581f7e`, merged in on
+4 December; before that `97c995c`, `6dbc3e7` and `37bb30f`) with the changes below. Several rows below were upstream PRs we carried and that
 upstream has since merged (#31, #38, #43, #44, #45, #47, #67, #87/#100, #28, and since 3 December #193, #194, #195); upstream's own versions are used for them now. The changes are used and measured on one PC. **No game files, game data, logs, saves or binaries are included.** Bring your own
 dump. License: GPL-3.0-or-later, as upstream; every change keeps its author and names where it came from.
 
@@ -10,7 +10,7 @@ dump. License: GPL-3.0-or-later, as upstream; every change keeps its author and 
 | PC | Ryzen 7 9700X, 32 GB, Radeon RX 9070 XT 16 GB (Resizable BAR), two 1920×1080 screens (165 Hz, 75 Hz) |
 | OS | Bazzite (Fedora atomic), kernel 7.3 |
 | Driver | Mesa 26.3.1 + this branch's `patches/mesa.patch`, only for the game's process (`VK_DRIVER_FILES`) |
-| Runtime | GE-Proton 11-11 with a wineserver that keeps mapped views in a tree (as upstream's `patches/wine.patch`) |
+| Runtime | GE-Proton 11-16 with its own wineserver since 4 December (before that GE-Proton 11-11 with a wineserver that keeps mapped views in a tree, as upstream's `patches/wine.patch`) |
 | Profile | Series X, ray tracing off |
 
 ## What this branch adds
@@ -68,6 +68,20 @@ Everything new is off by default unless the switch column says "on".
 | Bench input from a file (`VICTORY_KEYS_FILE`: a duration in ms and virtual key codes), scripted keys also move a real pad's sticks, with or without focus | — | Adapted from edsuuu/VI-BR-PORT `cf3394b6` |
 | Texture queue: the slots waiting for an upload are kept ordered by the frame they are due, and the census counts change as slots come, go and change, so a frame reads only the slots that are due instead of walking every slot under the queue's lock (upstream measured 1.9 ms a frame with about 27,000 slots waiting, 1.5 µs after). The result is the same; a randomized test checks it against the full walk | on | upstream `00e353f` (after `97c995c`), TreXito; authorship kept |
 | Pipeline library loads of different names no longer wait for each other: only loads of one exact name exclude each other, and different names share only a brief bookkeeping lock, never the driver's load call (before, names shared 64 locks by a hash) | on | upstream PR [#335](https://github.com/lobomfz/VIctory-xmem/pull/335) `1d234cc`, loyodea; authorship kept |
+| **Upstream `main` `b581f7e` merged in** (4 December). In without a switch: grey flickering textures (`a863a79`), the hold of the guards' lock (`ba02ef7`), the range allocator race (`a8df01c`), dark stripes on glass (`e5243e4`), -0 against +0 in `mad` (`ca165e7`). Upstream's own range allocator patch goes in only when ours is off (`VICTORY_ALLOC_LOCK=0`): both mend the same place, and together the second found bytes it did not expect. Upstream split its README into `docs/`; the rows of our settings are in `docs/SETTINGS.md` under "Settings of the CGBJ build" | — | merge, ours |
+| **The title is given 96 blocks of frame memory in place of 32.** The title's five threads that record a frame's commands take 256 KiB blocks from a pool of 32. A used block is handed out again only once the card has finished its frame, and a thread without a block spins in `Sleep(1)` with no limit. The card runs about a frame behind here, so in the city the pool ran dry and frames stood still. Six bytes of the title's image in memory (`mov r14d, 32`) are replaced after the twelve bytes at that place are compared; the file on disk is not touched | `VICTORY_FRAME_BLOCKS=96` (33 to 192; unset: the title's 32) | ours (`crates/victory-loader/src/frame_blocks.rs`), found with the sampling profile below |
+| **Our frame generation no longer drops the title's frames.** The presenting thread shows each real frame a set time after the title handed it over and the made frame in the middle before it (times are counted from the handover, not from `Present` returning, so the cost of the presents does not add up), takes a finished command list of its own or makes one more, and lets two frames wait for it. Before, 17-18 % of the frames the title drew never reached the screen; after, 0.7 % (40.4 drawn a second, 80.3 shown, in a 21 minute game) | `VICTORY_FRAMEGEN_TIMED=1`, `VICTORY_FRAMEGEN_LATENCY=6` | ours (`crates/victory-gpu/src/host/fgdirect.rs`) |
+| The title's textures cut from texture blocks at tight alignment; small upload buffers for what submissions send up, spare ones let go. Upstream turns both on by itself; here each waits for its switch | `VICTORY_TEXTURE_TIGHT=1`, `VICTORY_SEND_LEAN=1` | upstream PRs #459, #458, Jenslee Dsouza; authorship kept |
+| Shaders find a texture's view and a buffer's range by its record in the title's heap instead of hashing a key and reading the host's table. On our city route 23.7 ms a frame against 24.5 (+4 % frames, three runs each, alternating) | `VICTORY_RECORD_PLACES=2`, `VICTORY_RECORD_RANGES=1` (shaders are prepared again once) | upstream #329, Taylor Jones; measured here |
+| **A submission's joined parts go to the queue in one call**, with a barrier between each two parts: half the calls to vkd3d-proton's queue a frame (20 in place of 38). The title's texture page mappings wait for everything sent before them (see "Where the long frames come from" below), so fewer calls ahead of them means a shorter wait: 0.6-1.1 ms a frame in four runs of five against 2.4-3.4 without it | `VICTORY_PARTS_ONE_CALL=1` | the switch is upstream's (Taylor Jones); found to help the mappings and measured here |
+| Command allocators of host lists kept instead of made anew every 60 s | `VICTORY_KEEP_HOST_BUFFERS=1` | upstream, Taylor Jones |
+| Our writes into title memory (a DirectStorage read's completion, copies into title memory) open their guarded blocks one at a time with the guards' lock shared, as a write fault does, instead of holding the lock alone for the whole range | `VICTORY_STREAM_SHARED=1` | ours |
+| DirectStorage on 8 workers: 16 (what upstream's "one a logical core" comes to on this processor) gave more long frames in the city here | `VICTORY_DSTORAGE_WORKERS=8` | ours (measurement) |
+| The FSR upscaler's own sharpening. The title asks for none (the log says `FidelityFX: the title's sharpening enabled=false` once); no cost in frames | `VICTORY_FSR_SHARPNESS=<0 to 1>` | ours |
+| Dark places: a floor for the indirect light at night that follows the title's exposure, whole cells for small lamps, the depth kept for reflections (dark rooms, shining matte cloth); with them the host upscaler runs without its own exposure | `VICTORY_AMBIENT_NIGHT=0.03`, `VICTORY_AMBIENT_KEEP_WHOLE=20`, `VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH=1`; `VICTORY_FSR_AUTO_EXPOSURE=0`, `VICTORY_FSR_PRE_EXPOSURE=0.25` | ours; the two FSR exposure switches are upstream #442, TreXito |
+| For the evening shadows that flicker: indirect executions kept out of batches that no longer hold, named programs' dispatches in the title's order. Tried here, nothing seen to change | `VICTORY_INDIRECT_ALONE=1`, `VICTORY_THIN_ORDER=<hashes>` | ours after upstream #121 and #204; `VICTORY_THIN_ORDER` is kroeeee-eeee's |
+| **What a long frame was spent on.** Every frame of 50 ms or more gets a `long frame` line: preparing, waiting for the card, copies, texture uploads and megabytes, and (new) the time lists waited for textures still on their way to the card (`ahead_wait_ms`). A sampling profile is in every build and written as it is taken (`victory profile-probe` tries it without a title), and a stack walk of another thread can no longer take the process down | — | ours; the long-frame lines are upstream's (Oliwier Kulczycki) |
+| A launcher made plain: graphics presets (Smooth / Balanced / Pretty), frame generation and the trainer in sight, everything else folded into one row; FSR sharpening among the advanced rows | — | ours ([bazzite-launcher](bazzite-launcher/README.md)) |
 
 ## Measured
 
@@ -90,10 +104,66 @@ frame generation; the log's medians in scenes of 1,500 draws or more): real fram
 2 December), shown 65 (61); MangoHud: frames over 50 ms 0 (33), over 100 ms 0 (9), the longest 50 ms (362), the 1 %
 low 29.7 fps (16.2). One walk each.
 
+4-5 December, the city. A scripted route through the city (about 140 s of walking with camera turns from one saved
+game, the settings below, Pretty, FSR at 0.75, frame generation on). Every run meets another crowd (6,400 to 9,600
+draws a frame), so runs are compared by a fit of frame time against draws, read at 7,500 draws; "long" is a frame of
+50 ms or more. Variants alternate run by run.
+
+| Variant | ms a frame | Frames / s | Long frames / min | Runs |
+|---|---:|---:|---:|---:|
+| Before the merge of `b581f7e` | 24.2 | 41.4 | 30 | 3 |
+| Merged | 24.3-24.5 | 40.7-41.2 | 34-44 | 6 |
+| Merged, shaders read the records (`VICTORY_RECORD_*`) | 23.7 | 42.3 | 37 | 3 |
+| The same, `VICTORY_PARTS_ONE_CALL=1` (the measuring build) | 22.7 | 44.0 | 15-37, one run 101 | 5 |
+| The same without it, alternating | 23.1 | 43.3 | 26-55 | 5 |
+
+With `VICTORY_PARTS_ONE_CALL=1` the slowest tenth of the 5-second windows ran at 33.7-36.2 frames a second against
+32.3-34.3 without it.
+
+### Where the long frames come from
+
+5 December, a sampling profile of the long frames and then counters (a branch of measurements, not in this one yet):
+
+- The title's `CopyPageMappings` (the page mappings of its streamed textures, about two a frame, 20-40 ranges and
+  2.5 MB each) run on our submission lane, and each first waits until vkd3d-proton has handed the driver everything
+  sent before it (the lock of the command queue that the DXVK interop gives, then an empty submission at the unlock).
+- In long frames this wait is 72-80 % of the time beyond 25 ms. vkd3d-proton's submission thread spends 55 % of its
+  time in `vkQueueSubmit2`, about 0.3 ms a call, and got 38 calls a frame.
+- Not waiting again for a mapping that follows another one in the lane made things worse (24.7 ms against 22.7); two
+  shader switches of upstream #379 (`VICTORY_UNIFORM_GUEST_LOADS`, `VICTORY_CLUSTER_GUEST_LOADS`) cost 4 % here;
+  a texture a frame needs moved to the front of the upload queue, with 4 upload threads, changed nothing. None is on.
+- Long frames a minute follow the megabytes of textures a frame: in play, minutes with under 4 MB a frame have 2-16,
+  minutes with 7-12 MB have 90-180. Four in five long frames carry 8 MB of textures or more, one in seven a pipeline
+  bound for the first time. With the card full (87-89 % of the budget from the fifth minute on) the host lets go
+  about a tenth of what is uploaded; most of the load is new textures as the player moves.
+- Frame generation makes it worse: [the same evening's two games](bazzite-sessions/2026-12-05-with-and-without-frame-generation.md),
+  one with it and one without, had 82 and 34 long frames a minute after the first minute. The player's words: far fewer micro-freezes
+  without it. The next work here is on play without frame generation.
+
 Long play sessions, with frames a second over time, memory and what was seen:
-[one hour, 1 December](bazzite-sessions/2026-12-01-one-hour.md) (no crash; real frames median 36.5, shown 71.7).
+[one hour, 1 December](bazzite-sessions/2026-12-01-one-hour.md) (no crash; real frames median 36.5, shown 71.7);
+[two hours, 2 December](bazzite-sessions/2026-12-02-two-hours.md);
+[with and without frame generation, 5 December](bazzite-sessions/2026-12-05-with-and-without-frame-generation.md).
 
 ## Settings we play with
+
+Since 5 December (Pretty, FSR at 0.75; before that the line further down):
+
+```sh
+./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UPSCALER=7 VICTORY_FSR_HOST=1 VICTORY_FFX_SCALE=0.75 \
+  VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1 VICTORY_FRAMEGEN_TIMED=1 VICTORY_FRAMEGEN_LATENCY=6 \
+  VICTORY_FULLSCREEN=1 VICTORY_MODS=1 VICTORY_KEEP_GPU_WRITTEN=1 VICTORY_CARD_PULL=auto VICTORY_CARD_POOL=1 \
+  VICTORY_LOD_SCALE=0.7 VICTORY_SMART_BARRIERS=1 VICTORY_PAGES=wc VICTORY_PAGES_CPU_QUIET=75 VICTORY_PAGE_ADAPTIVE=1 \
+  VICTORY_NEUTRAL_ALPHA=128 VICTORY_RANGE_GUARD=heal VICTORY_ANTI_FLICKER=0 VICTORY_DSTORAGE_WORKERS=8 \
+  VICTORY_KEEP_HOST_BUFFERS=1 VICTORY_STREAM_SHARED=1 VICTORY_FSR_AUTO_EXPOSURE=0 VICTORY_FSR_PRE_EXPOSURE=0.25 \
+  VICTORY_AMBIENT_KEEP_WHOLE=20 VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH=1 VICTORY_AMBIENT_NIGHT=0.03 \
+  VICTORY_FRAME_BLOCKS=96 VICTORY_TEXTURE_TIGHT=1 VICTORY_SEND_LEAN=1 VICTORY_RECORD_PLACES=2 VICTORY_RECORD_RANGES=1 \
+  VICTORY_PARTS_ONE_CALL=1
+```
+
+Without frame generation: the same line without the four `VICTORY_FRAMEGEN…` settings.
+
+Until 4 December:
 
 ```sh
 ./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UPSCALER=7 VICTORY_FSR_HOST=1 VICTORY_FFX_SCALE=0.67 \
@@ -134,6 +204,10 @@ from the SDK's `signedbin`), not included here.
   and shooting then ran without a crash for the sessions tried so far (minutes, not hours).
 - **Near-shore sand** is drawn since the `VICTORY_MESH_ONE_DIM` change; at night it still looks darker than one might
   expect, most likely lighting with ray tracing off.
+- **Micro-freezes while driving**: frames of 50 ms or more come in bursts where the world streams in (see "Where the
+  long frames come from"). 34 a minute without frame generation and 82 with it in the games of 5 December, most of
+  them 50-80 ms. The wait of the title's page mappings for vkd3d-proton is the largest known part and is not fixed
+  yet; `VICTORY_PARTS_ONE_CALL=1` shortens it.
 - **Textures** go black or flicker for a moment while the world streams in, most in the city and right after entering a
   shop; standing still they settle. PR #31/#44 help partly; on RX 9070 XT cards see also upstream issue
   [#69](https://github.com/lobomfz/VIctory-xmem/issues/69) (a GPU write path into textures the host copy does not see).
@@ -168,5 +242,5 @@ from the SDK's `signedbin`), not included here.
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors; [xmem](https://github.com/lobomfz/VIctory-xmem)
 by lobomfz and its contributors; zeex64 (ReVIctory), PedroRBC, Unverifiedd, HeroOfOlympus, SlaktarnVI, psychonaut0, BrayanOfficiel, luniiya, YuKongA, LloydNicholson, trustno1-coder, oakboat (gta6master), zocram4cc, v.victory, claude-enjoyer-6205,
 MrSkelee, edsuuu, Jenslee Dsouza, k-qno1, Austin, ramc1312, eirik200, EdouardSence, victorizando-byte, AndreRese, Arvi23,
-Lightje, kyle41313. Code in this branch was written with Claude (Anthropic) and
+Lightje, kyle41313, TreXito, loyodea, Taylor Jones, Oliwier Kulczycki, kroeeee-eeee, delacor. Code in this branch was written with Claude (Anthropic) and
 reviewed with Codex (OpenAI).

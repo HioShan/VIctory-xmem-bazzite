@@ -60,6 +60,8 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// The pipeline bound is one of `VICTORY_THIN_ORDER`'s ([`order`]).
+    ordered: bool,
 }
 
 impl Drop for Front {
@@ -86,6 +88,7 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.ordered = order::of(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -140,9 +143,13 @@ impl Front {
             .unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
+        let number = order::handed();
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            if let Some(number) = number {
+                inner.numbers.push_back(number);
+            }
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -192,6 +199,9 @@ pub(crate) struct Recording {
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Vec<u64>>,
+    /// The numbers of `chunks` among all streams handed over ([`order`]; none
+    /// without it).
+    numbers: VecDeque<u64>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -235,7 +245,7 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
-            let (chunk, back) = {
+            let (chunk, number, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
@@ -247,10 +257,13 @@ impl Recording {
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.numbers.pop_front(), inner.back as This)
             };
             let began = crate::clock::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            if let Some(number) = number {
+                order::translated(number);
+            }
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -272,6 +285,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for number in inner.numbers.drain(..) {
+            order::translated(number);
+        }
         give_back(
             inner
                 .chunks
@@ -392,6 +408,141 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    order::line(frames);
+}
+
+/// `VICTORY_THIN_ORDER=<hash>[,<hash>..]` (off): the order between lists at the
+/// dispatches and indirect executions of the named programs.
+///
+/// The title records its lists one call after another, and a call may count
+/// on what calls made before it, in whatever list, have done by then to what
+/// both read at their translation (a frame's tables of buffers, for one). The
+/// threads of ours translate each list in its order but the lists beside each
+/// other, so a call can be translated before an older call of another list.
+/// With the switch, a dispatch or indirect execution recorded with one of the
+/// named programs bound is translated only when every stream that was handed
+/// over before the title made the call is translated: the call writes down
+/// how far the handing over was (a number in its stream; the title's thread
+/// does not wait), and the thread of ours that comes to it waits for the
+/// older streams, 20 ms at most.
+///
+/// No two threads wait for each other: a stream gets its number when it is
+/// handed over, which is after every call in it was made, so each waits only
+/// for streams older than its own, and a list's own older streams are
+/// translated before it.
+///
+/// Measured on another line of this code base, where it removed the
+/// vegetation drawn at its farthest level of detail for one frame.
+mod order {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// The programs' hashes as the log names them (16 hex digits each).
+    fn names() -> &'static [String] {
+        static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+        NAMES.get_or_init(|| {
+            let asked = std::env::var("VICTORY_THIN_ORDER").unwrap_or_default();
+            let names: Vec<String> = asked
+                .split(',')
+                .map(str::trim)
+                .filter(|hash| !hash.is_empty() && *hash != "0")
+                .filter_map(|hash| {
+                    if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                        Some(hash.to_ascii_lowercase())
+                    } else {
+                        tracing::warn!(hash, "VICTORY_THIN_ORDER expects 16-digit shader hashes");
+                        None
+                    }
+                })
+                .collect();
+            if !names.is_empty() {
+                tracing::info!(
+                    programs = names.join(","),
+                    "these programs' dispatches are translated in the order the title made them among all lists (VICTORY_THIN_ORDER)"
+                );
+            }
+            names
+        })
+    }
+
+    /// Streams handed over so far, and the numbers of those not translated yet.
+    static HANDED: AtomicU64 = AtomicU64::new(0);
+    static WAITING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    /// Since the last line of the log: calls translated in their order, the
+    /// microseconds the translating threads waited for older streams, and
+    /// waits that gave up.
+    static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// Whether `pipeline` (the title's, alive, or null) is one of the named.
+    pub(super) fn of(pipeline: This) -> bool {
+        let names = names();
+        !names.is_empty() && crate::pipeline::has_shader(pipeline, names)
+    }
+
+    /// A stream is handed over: its number (none without the switch).
+    pub(super) fn handed() -> Option<u64> {
+        if names().is_empty() {
+            return None;
+        }
+        // (Numbered under the lock, so a number a call wrote down is among
+        // the waiting until its stream is translated.)
+        let mut waiting = held(&WAITING);
+        let number = HANDED.fetch_add(1, AcqRel) + 1;
+        waiting.insert(number);
+        Some(number)
+    }
+
+    /// The stream of that number is translated (or let go of).
+    pub(super) fn translated(number: u64) {
+        held(&WAITING).remove(&number);
+    }
+
+    /// In the title's call, before a dispatch or indirect execution is
+    /// written down.
+    #[inline]
+    pub(super) fn at_call(front: &mut Front) {
+        if front.ordered {
+            front.put(ORDER, &[HANDED.load(Acquire)]);
+        }
+    }
+
+    /// The call after this is one made when `before` streams were handed
+    /// over: they are waited for.
+    pub(super) fn at_translation(before: u64) {
+        let oldest_is_older = || {
+            held(&WAITING)
+                .first()
+                .is_some_and(|&oldest| oldest <= before)
+        };
+        STATS[0].fetch_add(1, Relaxed);
+        if !oldest_is_older() {
+            return;
+        }
+        let began = std::time::Instant::now();
+        let until = began + std::time::Duration::from_millis(20);
+        while oldest_is_older() {
+            if std::time::Instant::now() >= until {
+                STATS[2].fetch_add(1, Relaxed);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    /// For the frame-rate line.
+    pub(super) fn line(frames: f64) {
+        if names().is_empty() {
+            return;
+        }
+        let [calls, micros, gave_up] = STATS
+            .each_ref()
+            .map(|n| n.swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "calls translated in the order the title made them, per frame (VICTORY_THIN_ORDER): {calls:.1}; the translating threads waited {:.2} ms for older streams; {gave_up:.2} waits gave up after 20 ms",
+            micros / 1000.0
+        );
+    }
 }
 
 #[inline]
@@ -532,6 +683,7 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const ORDER: u64 = after(17);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -574,6 +726,32 @@ fn record(handle: u64) -> [u64; RECORD] {
     words
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
+
+/// The entries that `VICTORY_THIN_ORDER` looks at ([`order`]).
+extern "system" fn set_pipeline_ordered(this: This, pipeline: This) {
+    front(this).ordered = order::of(pipeline);
+    set_pipeline(this, pipeline);
+}
+extern "system" fn dispatch_ordered(this: This, x: u32, y: u32, z: u32) {
+    order::at_call(front(this));
+    dispatch(this, x, y, z);
+}
+extern "system" fn dispatch_x_ordered(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    order::at_call(front(this));
+    dispatch_x(this, x, y, z, flags);
+}
+extern "system" fn execute_indirect_ordered(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    order::at_call(front(this));
+    execute_indirect(this, signature, max, arguments, offset, count, count_offset);
+}
 
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
@@ -861,6 +1039,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if run_plain(op, list, w) {
             continue;
         }
+        if op == ORDER {
+            order::at_translation(w[0]);
+            continue;
+        }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
@@ -984,7 +1166,7 @@ const MINE: [(usize, *const ()); 50] = [
     (10, list_reset as *const ()),
     (12, draw as *const ()),
     (13, draw_indexed as *const ()),
-    (14, dispatch as *const ()),
+    (14, dispatch_ordered as *const ()),
     (15, copy_buffer_region as *const ()),
     (16, copy_texture_region as *const ()),
     (17, copy_resource as *const ()),
@@ -994,7 +1176,7 @@ const MINE: [(usize, *const ()); 50] = [
     (22, scissors as *const ()),
     (23, blend_factor as *const ()),
     (24, stencil_ref as *const ()),
-    (25, set_pipeline as *const ()),
+    (25, set_pipeline_ordered as *const ()),
     (26, barrier as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
@@ -1015,14 +1197,14 @@ const MINE: [(usize, *const ()); 50] = [
     (50, targets as *const ()),
     (51, clear_dsv as *const ()),
     (52, clear_rtv as *const ()),
-    (59, execute_indirect as *const ()),
+    (59, execute_indirect_ordered as *const ()),
     (60, copy_memory as *const ()),
     (68, depth_bounds as *const ()),
     (69, write32 as *const ()),
     (70, write64 as *const ()),
     (71, wait_value as *const ()),
     (72, wait_value64 as *const ()),
-    (78, dispatch_x as *const ()),
+    (78, dispatch_x_ordered as *const ()),
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),

@@ -15,8 +15,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, SuspendThread,
+    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::{MAX_FRAMES, locate, unwind_into};
@@ -101,6 +101,7 @@ pub(crate) fn other_threads() -> Vec<u32> {
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    crate::walk::ready();
     let ids = other_threads();
     eprintln!("VIctory: stacks of {} threads", ids.len());
     for id in ids {
@@ -130,6 +131,9 @@ pub fn dump_stacks() {
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).
+/// The walk is `walk`'s: a fault in it ends it with the frames found until
+/// then, and a thread held too long is resumed (CGBJ-116; call
+/// `walk::ready` once before the first of these).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
@@ -146,6 +150,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     if unsafe { SuspendThread(thread) } == u32::MAX {
         return (frames, (0, 0, 0));
     }
+    crate::walk::hold(thread);
     // SAFETY: writes `info`, whose layout and size are the system's.
     let status = unsafe {
         NtQueryInformationThread(
@@ -157,8 +162,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
         )
     };
     if status != 0 || info.teb.is_null() {
-        // SAFETY: suspended above.
-        unsafe { ResumeThread(thread) };
+        crate::walk::resume(thread);
         return (frames, (0, 0, 0));
     }
     // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
@@ -167,15 +171,14 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
-    // SAFETY: reads and resumes the thread suspended above; nothing until
-    // the resume allocates or takes a lock the thread could hold besides
-    // the unwinder's own.
-    unsafe {
-        if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
-        }
-        ResumeThread(thread);
+    // SAFETY: reads the thread suspended above; nothing until the resume
+    // allocates or takes a lock the thread could hold besides the
+    // unwinder's own (for which `walk` has its watch).
+    if unsafe { GetThreadContext(thread, &mut context.0) } != 0 {
+        let context = context.0;
+        crate::walk::guarded(&mut || unwind_into(context, low, high, &mut frames));
     }
+    crate::walk::resume(thread);
     (frames, (info.priority, info.base_priority, info.affinity))
 }
 

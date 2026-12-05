@@ -131,7 +131,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     .then(|| crate::ambient::role(bytes))
                     .flatten(),
                 #[cfg(windows)]
-                probe: crate::lightprobe::on()
+                probe: crate::lightprobe::wanted()
                     .then(|| crate::lightprobe::role(bytes))
                     .flatten(),
                 #[cfg(windows)]
@@ -476,6 +476,16 @@ const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geomet
 fn pipeline<'a>(this: This) -> &'a Pipeline {
     // SAFETY: the title passes one of our pipelines.
     unsafe { &*this.cast::<Pipeline>() }
+}
+
+/// Whether one of a title pipeline's shaders is among `hashes` (as the log
+/// names them). `this` is one of ours and alive, or null.
+pub(crate) fn has_shader(this: This, hashes: &[String]) -> bool {
+    !this.is_null()
+        && pipeline(this)
+            .shaders
+            .iter()
+            .any(|shader| hashes.contains(&shader.hash))
 }
 
 /// List method: logs each pipeline's shaders the first time a list binds

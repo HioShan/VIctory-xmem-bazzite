@@ -93,7 +93,11 @@ fn save(path: &Path, name: &str, blob: &[u8], durable: bool) -> io::Result<()> {
         f.write_all(name.as_bytes())?;
         f.write_all(blake3::hash(blob).as_bytes())?;
         f.write_all(blob)?;
-        if durable {
+        // A sync per file made preparation wait on the disk: on btrfs over
+        // LUKS the 94,000 pipelines' fsyncs held workers in the log commit
+        // with the processors half idle. A file the power cut short fails
+        // its hash on load and is made again (VICTORY_WARM_SYNC=1: as before).
+        if durable && sync_each() {
             f.sync_all()?;
         }
         drop(f);
@@ -103,6 +107,11 @@ fn save(path: &Path, name: &str, blob: &[u8], durable: bool) -> io::Result<()> {
         let _ = std::fs::remove_file(tmp);
     }
     result
+}
+
+fn sync_each() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WARM_SYNC").is_ok_and(|v| v == "1"))
 }
 
 /// A file for [`save_later`]'s thread, or a request to say when all those
@@ -315,16 +324,26 @@ pub(super) fn pipeline(
     Ok(pso)
 }
 
-/// Processes that make the pipelines before the game: two thirds of the
-/// logical processors, as `victory warm` takes by itself, at most 16 and as
-/// many as the memory takes (768 MiB each beside 8 GiB). Half of them, at
-/// most 10, left a 24-thread i7-13700K 38% idle for the half hour a new
-/// translator takes (2026-12-02: 7,000 of 94,839 in 170 s, workers at 100%).
+/// Processes that make the pipelines before the game: half the logical
+/// processors, at most 16 and as many as the memory takes (768 MiB each
+/// beside 8 GiB). A worker can use two CPU threads: on the 24-core,
+/// non-SMT host in #325, 12 processes made progress while 16 stalled.
 pub(super) fn jobs() -> usize {
+    // VICTORY_WARM_JOBS=<n>: that many, 1 to 64, whatever the memory says.
+    if let Some(n) = std::env::var("VICTORY_WARM_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return n.clamp(1, 64);
+    }
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     let memory = crate::host::available_physical_ram()
         .map_or(4, |n| (n.saturating_sub(8 << 30) / (768 << 20)) as usize);
-    memory.min(cpus * 2 / 3).clamp(1, 16)
+    default_jobs(cpus, memory)
+}
+
+fn default_jobs(cpus: usize, memory: usize) -> usize {
+    memory.min(cpus / 2).clamp(1, 16)
 }
 
 pub(super) fn warm() -> io::Result<()> {
@@ -338,5 +357,33 @@ pub(super) fn warm() -> io::Result<()> {
         Err(io::Error::other(format!(
             "pipeline preparation failed ({status}); rerun play to resume"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_jobs;
+
+    #[test]
+    fn reported_24_core_host_leaves_room_for_two_threads_per_worker() {
+        assert_eq!(default_jobs(24, 32), 12);
+    }
+
+    #[test]
+    fn small_hosts_keep_at_least_one_worker() {
+        assert_eq!(default_jobs(1, 8), 1);
+        assert_eq!(default_jobs(2, 8), 1);
+        assert_eq!(default_jobs(3, 8), 1);
+    }
+
+    #[test]
+    fn memory_still_limits_workers() {
+        assert_eq!(default_jobs(24, 4), 4);
+        assert_eq!(default_jobs(24, 0), 1);
+    }
+
+    #[test]
+    fn large_hosts_keep_the_process_cap() {
+        assert_eq!(default_jobs(64, 64), 16);
     }
 }

@@ -1,5 +1,9 @@
 #!/bin/bash
 set -euo pipefail
+if (( EUID == 0 )); then
+  echo "run setup.sh as your normal user, not with sudo: the build uses systemd-run --user and must not leave root-owned files in the checkout"
+  exit 1
+fi
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 deps=$root/deps
 sys=$WINEPREFIX/drive_c/windows/system32
@@ -74,14 +78,26 @@ source_of() {
 }
 
 step_tools() {
-  local missing=() pc=() need_mesa_deps=0 step
-  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip widl cargo rustup make flex bison systemd-run unshare; do
+  local missing=() pc=() need_mesa_deps=0 step rustup_init=0
+  if ! command -v rustup >/dev/null; then
+    if command -v rustup-init >/dev/null; then
+      rustup_init=1
+    else
+      missing+=(rustup)
+    fi
+  fi
+  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip widl cargo make flex bison systemd-run unshare; do
+    if [ "$t" = cargo ] && (( rustup_init )); then continue; fi
     command -v "$t" >/dev/null || missing+=("$t")
   done
   if [ -z "${PROTON_DIR:-}" ]; then
     command -v wine >/dev/null || missing+=(wine)
   fi
-  if (( ${#missing[@]} )); then echo "install first: ${missing[*]}"; exit 1; fi
+  if (( ${#missing[@]} )); then echo "install first: ${missing[*]}"; fi
+  if (( rustup_init )); then
+    echo "rustup is installed but not set up: run rustup-init once (Fedora's rustup package installs rustup-init), then open a new shell or put ~/.cargo/bin on PATH"
+  fi
+  if (( ${#missing[@]} || rustup_init )); then exit 1; fi
   for step in "$@"; do
     if [ "$step" = mesa ]; then need_mesa_deps=1; fi
   done
@@ -210,20 +226,42 @@ step_prefix() {
   if [ -d "$deps/fsr4/system32" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
 }
 
+# The driver's ML frame generation checks the version RtlGetVersion reports.
+step_win11() {
+  if [ ! -f "$WINEPREFIX/system.reg" ]; then echo "no prefix: run ./setup.sh prefix first"; exit 1; fi
+  if ! awk '/^\[/ { s = /^\[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\]/ } s && /^"CurrentBuildNumber"="2[2-9][0-9][0-9][0-9]"/ { f = 1 } END { exit !f }' "$WINEPREFIX/system.reg"; then
+    echo "setting the prefix to Windows 11"
+    WINEDLLOVERRIDES='mscoree,mshtml=d;winemenubuilder.exe=d' WINESERVER="$WINESERVER_BIN" "$WINE_BIN" winecfg -v win11
+    "$WINESERVER_BIN" -w
+  fi
+}
+
 step_victory() {
   echo "building victory"
   "$root/build.sh"
 }
 
 step_fsr4() {
-  local bridge=${PROTON:+$PROTON/files/lib/wine/x86_64-windows/amdxc64.dll}
-  local proton
-  # The Proton env.sh found first: it may be none of Steam's own.
-  for proton in "$PROTON_DIR" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*; do
-    if [ -n "$bridge" ]; then break; fi
-    if [ -f "$proton/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$proton/files/lib/wine/x86_64-windows/amdxc64.dll; fi
+  local bridge="" proton dll
+  local -a protons
+  if [ -n "${PROTON:-}" ]; then
+    protons=("$PROTON")
+  else
+    mapfile -t protons < <(ls -d /usr/share/steam/compatibilitytools.d/*/ "$HOME"/.local/share/Steam/compatibilitytools.d/*/ 2>/dev/null | sort -Vr)
+    protons=("$PROTON_DIR" "${protons[@]}" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*)
+  fi
+  for proton in "${protons[@]}"; do
+    dll=$proton/files/lib/wine/x86_64-windows/amdxc64.dll
+    [ -f "$dll" ] || continue
+    [ -n "$bridge" ] || bridge=$dll
+    # Only shims with the MLFG patch let amdxcffx64 offer the ML generator.
+    if grep -aq UpdateFfxApiProviderEx "$dll"; then bridge=$dll; break; fi
   done
   if [ ! -f "$bridge" ]; then echo "amdxc64.dll comes from proton: point at one with PROTON=/path/to/proton"; exit 1; fi
+  echo "amdxc64.dll from $bridge"
+  if ! grep -aq UpdateFfxApiProviderEx "$bridge"; then
+    echo "warning: this amdxc64.dll can't expose ML frame generation (VICTORY_FIDELITYFX_FRAMEGEN=4 falls back to 3.x); use GE-Proton 11, Proton-EM 10.0-33+ or proton-cachyos (PROTON=/path/to/proton)"
+  fi
   fetch "${FSR4[@]}" "$deps/fsr4/amd_fidelityfx_upscaler_dx12.dll"
   fetch "${FSR4_FG[@]}" "$deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll"
   if ! echo "${FSR4_DRIVER[1]}  $deps/fsr4/system32/amdxcffx64.dll" | sha256sum -c --status 2>/dev/null; then
@@ -243,7 +281,7 @@ if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
 step_tools "$@"
 for step in "$@"; do
   case "$step" in
-    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4) "step_$step";;
-    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4]..."; exit 1;;
+    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|win11) "step_$step";;
+    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|win11]..."; exit 1;;
   esac
 done

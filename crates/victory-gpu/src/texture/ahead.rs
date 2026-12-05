@@ -180,7 +180,17 @@ pub(crate) fn listed(copy: &HostTexture) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
+    let us = started.elapsed().as_micros() as u64;
+    WAITED_US[0].fetch_add(us, Relaxed);
+    WAITED_US[1].fetch_max(us, Relaxed);
 }
+
+/// Since the start: the microseconds lists waited in [`listed`] for uploads on
+/// their way here, and the longest wait. Said in the line of this module and,
+/// per frame, in the host's `long frame` line (`ahead_wait_ms`): to tell
+/// whether these waits are what makes the long frames of streaming (Claude
+/// Opus 5.5, CGBJ-120; nothing measured them before).
+pub(crate) static WAITED_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The copy queue and its threads, made on first use.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
@@ -360,12 +370,14 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
             tracing::info!(
-                "textures uploaded ahead of the lists, since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists, since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists, {:.0} ms in all, the longest wait {:.0}",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
-                STATS[5].load(Relaxed)
+                STATS[5].load(Relaxed),
+                WAITED_US[0].load(Relaxed) as f64 / 1e3,
+                WAITED_US[1].load(Relaxed) as f64 / 1e3
             );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();

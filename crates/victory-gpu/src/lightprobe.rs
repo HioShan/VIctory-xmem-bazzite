@@ -1,5 +1,7 @@
 //! Diagnostics of the picture's light, frame by frame
-//! (`VICTORY_LIGHT_PROBE=<file.csv>`): what the title's exposure programs
+//! (`VICTORY_LIGHT_PROBE=<file.csv>`), and the title's exposure for the
+//! night's floor of the indirect light (`VICTORY_AMBIENT_NIGHT`, with no
+//! file): what the title's exposure programs
 //! and the stand-in for the indirect light (`crate::ambient`) hold, written
 //! by the card into a ring of records the processor reads a few frames
 //! later, one line a frame.
@@ -24,7 +26,7 @@
 //! mean, stand-in mean, written mean, stand-in slow mean (rgb).
 
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -86,6 +88,24 @@ fn file() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
 /// Whether the probe is on.
 pub(crate) fn on() -> bool {
     file().is_some()
+}
+
+/// Whether the exposure program is followed: for the file, or for the
+/// night's floor of the indirect light (`VICTORY_AMBIENT_NIGHT`), which
+/// needs the title's exposure and no file.
+pub(crate) fn wanted() -> bool {
+    on() || crate::ambient::night_on()
+}
+
+/// The title's exposure as last read from the ring (bits of a float; 0:
+/// none read yet).
+static EXPOSURE: AtomicU32 = AtomicU32::new(0);
+
+/// The title's exposure of a frame `LAG` frames ago, once one was read. It
+/// moves by 0.65 of the difference a second, so the lag does not show.
+pub(crate) fn exposure() -> Option<f32> {
+    let e = f32::from_bits(EXPOSURE.load(Relaxed));
+    (e.is_finite() && e > 0.0).then_some(e)
 }
 
 const RS_EXPOSURE: &str = "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), UAV(u0), UAV(u1), UAV(u2)";
@@ -228,6 +248,7 @@ fn write_old(pass: &Pass, now: u64) {
         return;
     }
     let f = |i: usize| f32::from_bits(words[i]);
+    EXPOSURE.store(words[4], Relaxed);
     let ms = WHEN[slot as usize].load(Relaxed);
     let samples = words[16];
     let mean = |i: usize| {

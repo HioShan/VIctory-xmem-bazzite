@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -39,6 +41,7 @@ pub mod external;
 mod faultbook;
 pub(crate) mod fence;
 pub mod frame;
+mod framemark;
 // Claude Opus 5.5, CGBJ-065: AMD frame generation on the host (VICTORY_FRAMEGEN=1), from chapter-xen;
 // named hostfg since upstream's own `framegen` (VICTORY_FIDELITYFX_FRAMEGEN) came in (CGBJ-086).
 pub mod hostfg;
@@ -140,6 +143,13 @@ pub use host::node_test::standalone as node_probe;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
     copystat::phase()
+}
+
+/// Frames presented so far, the microseconds at the last one and the same
+/// clock now (`framemark`), for the sampling profiler. In every build.
+/// (CGBJ-116)
+pub fn frame_mark() -> (u64, u64, u64) {
+    framemark::mark()
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.
